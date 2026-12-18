@@ -1,0 +1,162 @@
+#pragma once
+#import <UIKit/UIKit.h>
+
+#include <string>
+
+// ---- Theme (docs/DESIGN.md) ----
+#define PS_RGB(hex) [UIColor colorWithRed:((hex >> 16) & 0xFF) / 255.0 green:((hex >> 8) & 0xFF) / 255.0 blue:(hex & 0xFF) / 255.0 alpha:1]
+#define PS_PRIMARY PS_RGB(0xaeb405)  // over the game: its overlays, menu and load screen
+#define PS_ACCENT PS_RGB(0xC1D72E)   // the launcher
+#define PS_CAPTION PS_RGB(0xACB4BE)  // the launcher's captions ("LAST PLAYED")
+#define PS_BG PS_RGB(0x1e1e1e)
+#define PS_BG2 PS_RGB(0x2F3541)
+
+UIButton* PSPrimaryButton(NSString* title);
+UIButton* PSSecondaryButton(NSString* title);
+void PSStyleChoice(UIButton* b, BOOL selected);  // primary when selected, secondary otherwise
+UILabel* PSHeader(NSString* text);
+UILabel* PSSubheader(NSString* text);
+UILabel* PSHelp(NSString* text);
+UILabel* PSBody(NSString* text);
+UIStackView* PSOverlayOpacityControl(void (^changed)(void));
+
+// A bundled icons/<name>.svg drawn into a template image `size` points square
+// (tint it), centred; nil if it isn't there. Half-clear parts (opacity) stay so.
+UIImage* PSSvgImage(NSString* name, CGFloat size);
+
+// ---- Paths (everything lives in the app's root = Documents, visible in Files) ----
+NSString* PSRoot();
+NSString* PSDlcDir();
+NSString* PSSaveDir();  // the profiles' folders (src/core/profiles.h)
+// Title Update 2 as applied from Files (Library, not Documents; src/runtime/title_update.h).
+NSString* PSAppliedTuDir();
+NSString* PSSettingsPath();
+NSString* PSLogPath();
+// Starts log.txt afresh with the app, device and iOS versions: at launch and
+// each time the game starts (so a log holds one game session).
+// Opens log.txt: at app launch it carries on (a crashed session's log stays);
+// a game session moves it to log.prev.txt first (PSLogPrevPath) and starts anew.
+void PSLogStart(BOOL gameSession);
+NSString* PSLogPrevPath();
+std::string PSStd(NSString* s);
+NSString* PSNS(const std::string& s);
+
+NSString* PSAppVersion();  // "0.1.0" (version.yml)
+NSString* PSFormatBytes(uint64_t bytes);
+NSString* PSShortDate(NSDate* d);
+NSString* PSShortDateTime(NSDate* d);
+NSString* PSPlayTime(int64_t seconds);
+
+// ---- settings.json ----
+@interface PSSettings : NSObject
+@property(nonatomic) BOOL showFpsCounter;
+@property(nonatomic, copy) NSString* fpsCounterPosition;   // "left" | "right"
+@property(nonatomic, copy) NSString* performanceOverlay;   // "off" | "minimal" | "detailed" | "custom"
+// Where the performance overlay was dragged to (points from the game view's
+// top-left); not set until the player drags it, so it follows fpsCounterPosition.
+@property(nonatomic) BOOL overlayMoved;
+@property(nonatomic) CGPoint overlayOrigin;
+// The FPS counter's and performance overlay's background opacity: percent, 5..100 in steps of 5 (default 75).
+@property(nonatomic) NSInteger overlayOpacity;
+@property(nonatomic, copy) NSSet<NSString*>* hiddenOverlayMetrics;
++ (NSArray<NSString*>*)overlayMetrics;
+- (BOOL)showsOverlayMetric:(NSString*)metric;
+@property(nonatomic) BOOL skipStartupVideos;
+@property(nonatomic) BOOL skipCareerVideos;
+// Built-in mods (src/runtime/mods.h); they take effect at the next Play.
+@property(nonatomic, copy) NSString* handlingMod;    // "off" | "noob" | "sharp"
+@property(nonatomic) BOOL multiUnlocker;
+@property(nonatomic) BOOL economyMod;
+@property(nonatomic, copy) NSString* economyDifficulty;  // "ryo" | "grinder" | "sponsor" | "sheik"
+@property(nonatomic) BOOL hardcoreKings;
+@property(nonatomic) BOOL steeringFix;
+@property(nonatomic) BOOL hoodCam;
+// The HD texture mods; they need a GPU that reads BC textures (hdSupported).
+@property(nonatomic) BOOL hdUi;
+@property(nonatomic) BOOL hdLiveries;
+@property(class, nonatomic, readonly) BOOL hdSupported;
+// The mods' own options: kept while their mod is off, but they do nothing then.
+// Each is one of modOptionValues[name], the first being the default ("off"/"on" for a switch).
++ (NSDictionary<NSString*, NSArray<NSString*>*>*)modOptionValues;
+- (NSString*)modOption:(NSString*)name;
+- (void)setModOption:(NSString*)name to:(NSString*)value;
+// Cheats (src/runtime/cheats.h); they take effect at the next Play.
++ (NSArray<NSString*>*)cheatNames;  // the switches, all off by default
+- (BOOL)cheat:(NSString*)name;
+- (void)setCheat:(NSString*)name on:(BOOL)on;
+// Graphics. renderScale: percent of the game's 1280x720, 25..200 in steps of 5
+// (100 = the Xbox 360's own resolution).
+// antiAliasing: "off" | "bilinear" | "fxaa" | "taa" | "smaa" | "msaa2x" | "msaa4x".
+// anisotropicFiltering: "off" | "2" | "4" | "8" | "16".
+@property(nonatomic) NSInteger renderScale;
+@property(nonatomic, copy) NSString* antiAliasing;
+@property(nonatomic, copy) NSString* anisotropicFiltering;
+// MetalFX Upscaling: the game is drawn smaller than renderScale by the target's
+// factor (1 to 3) and upscaled to it.
+// Anti-aliasing comes before it; Bilinear and TAA can't be used with it (the
+// choice is kept: usedAntiAliasing).
+@property(nonatomic) BOOL upscaling;
+@property(nonatomic, copy) NSString* upscalingTarget;  // "native" | "quality" | "balanced" | "performance" | "ultra"
+@property(class, nonatomic, readonly) BOOL upscalingSupported;
+@property(nonatomic, readonly) BOOL upscales;                 // on, and the device has it
+@property(nonatomic, readonly) double drawnScale;             // percent the game is drawn at: renderScale unless it upscales
+@property(nonatomic, readonly) NSString* usedAntiAliasing;    // antiAliasing, or "off" if that can't be used now
+- (BOOL)canUseAntiAliasing:(NSString*)v;
++ (NSArray<NSString*>*)upscalingTargets;
++ (NSString*)upscalingTargetName:(NSString*)v;
+// reflectionScale: percent of the game's own reflection sizes (cube faces 256x256,
+// mirror 320x240): 300 (Ultra), 200 (High), 100 (Normal, the game's), 75 (Low), 50 (Very Low).
+@property(nonatomic) NSInteger reflectionScale;
+@property(nonatomic) NSInteger reflectionUpdateRate;
+// shadowQuality: percent of the game's own 1600x1600 shadow map: 200 (Ultra), 150
+// (High), 100 (Normal, the game's), 75 (Low), 50 (Very Low); 0: no shadows.
+@property(nonatomic) NSInteger shadowQuality;
+// aspectRatio: "game" (16:9, bars at the sides) | "fill" (the screen's own shape).
+@property(nonatomic, copy) NSString* aspectRatio;
+// Frame Rate: 30 (the console's), 40, 60 or 120 frames a second.
+@property(nonatomic) BOOL motionBlur;
+@property(nonatomic) NSInteger frameRate;
+// The screen refreshes at 40 or 30 Hz when the game runs at 40 or 30 fps (120 Hz screens).
+@property(nonatomic) BOOL matchRefresh;
+// Frame pacing (src/gpu/frame_pacer.h); tripleBuffer only counts with frameBuffer on.
+@property(nonatomic) BOOL frameBuffer;
+@property(nonatomic) BOOL tripleBuffer;
+@property(nonatomic) BOOL holdLateFrames;
+// Controls. Deadzones: "default" | "off" | "5" .. "50" (percent, steps of 5).
+@property(nonatomic) BOOL rumble;
+@property(nonatomic) double rumbleStrength;  // 0..16, steps of 0.5; 1 = the game's own strength (Game.mm)
+@property(nonatomic, copy) NSString* leftStickDeadzone;
+@property(nonatomic, copy) NSString* rightStickDeadzone;
+// Gyro steering (Controls tab, "Gyro Settings"; src/app/Gyro.h). gyroMaxRotation: degrees from full
+// left to full right, 45..1080 in steps of 45. gyroCenter: where the wheel is straight, degrees the
+// phone is turned right from level in landscape; set by Calibrate (gyroCalibrated), 0 until then.
+@property(nonatomic) BOOL gyroSteering;
+@property(nonatomic) NSInteger gyroMaxRotation;
+@property(nonatomic) double gyroDeadzone;  // degrees each way from straight that don't steer: 0.5..2, steps of 0.5
+@property(nonatomic) double gyroCenter;
+@property(nonatomic) BOOL gyroCalibrated;
++ (instancetype)shared;
++ (NSArray<NSString*>*)antiAliasingModes;
++ (NSArray<NSString*>*)anisotropicFilterings;
++ (NSArray<NSString*>*)deadzones;
++ (NSString*)antiAliasingName:(NSString*)v;
++ (NSString*)anisotropicFilteringName:(NSString*)v;  // "Off", "2x", ...
++ (NSString*)screenRatioName;  // the screen's shape, e.g. "19.5:9"
++ (BOOL)screenIs120Hz;          // ProMotion: 40 and 120 fps need it (even pacing)
++ (NSString*)deadzoneName:(NSString*)v;
+// Help text for a render scale: "Internal resolution: 960x540" ("... (Game)" at 100%);
+// "Upscaled resolution: ..." with upscaling on.
++ (NSString*)renderScaleHelp:(NSInteger)percent;
+// The size the game is drawn at: "1565×720 (19.5:9)", "1280×720 (Game)", "960×540".
++ (NSString*)renderSize:(double)percent;
+// Aspect Ratio "fill" on a screen wider than 16:9: how many times more pixels
+// the game is drawn across (screen / 16:9; 1 otherwise).
++ (double)fillWidthFactor;
+// A stick deadzone as a fraction (0 for default and off).
++ (double)deadzoneFraction:(NSString*)v;
+- (void)save;
+// Every setting back to its default (mods and cheats too), and saved. Nothing else:
+// the profiles, saves, game, update and DLC aren't settings.
+- (void)resetToDefaults;
+- (NSDictionary*)dictionary;
+@end

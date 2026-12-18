@@ -1,0 +1,714 @@
+// Touch on the game's own screens (touch_ui.h). Title Update 2 addresses.
+//
+// Positions are in the menu engine's units: 927.5 x 521.7 for the 16:9 picture,
+// from its middle, down is positive. With Aspect Ratio "fill" the menus keep
+// that shape in the middle of the wider picture, so the units stay the same.
+#include "touch_ui.h"
+
+#include "gyro.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "rt.h"
+
+using namespace rt;
+using Clock = std::chrono::steady_clock;
+
+namespace {
+constexpr double kWidth = 927.5, kHeight = 521.7;  // the 16:9 picture
+
+constexpr uint32_t kFEng = 0x82C32A9C;  // cFEng*; +0 the engine
+constexpr uint32_t kMap = 0x82C337C8;   // the career map
+constexpr uint32_t kSound = 0x82C32BE0;
+
+// The engine's messages. The mouse's:
+constexpr uint32_t kPressed = 0xF459B307, kReleased = 0x7EABCA56;
+// and the controller's:
+constexpr uint32_t kAccept = 0x406415E3, kLeft = 0x9120409E, kRight = 0xB5971BF1;
+
+// FEng package: +4 next, +0xC name, +0x20 the controllers it listens to (a bit
+// each), +0x28 takes input, +0x4C objects, +0xAC what the mouse can be on
+// (16 bytes each: object, x, y, state), +0xB0 how many.
+// Object: +4 next, +0x10 name hash, +0x18 type, +0x1C flags, +0x24 texture,
+// +0x2C data, +0x3C its messages, +0x60 and +0x64 a group's objects.
+constexpr uint32_t kImage = 1, kString = 2, kGroup = 5;
+
+constexpr uint32_t Hash(const char* s) {
+  uint32_t h = 0xFFFFFFFF;
+  for (; *s; s++) h = h * 33 + uint8_t(*s);
+  return h;
+}
+// n of "<name><n>" (1-9), 0 if it isn't one.
+uint32_t Numbered(uint32_t hash, const char* name) {
+  const uint32_t n = hash - Hash(name) * 33 - '0';
+  return n >= 1 && n <= 9 ? n : 0;
+}
+
+struct Point {
+  float x = 0, y = 0;
+};
+struct Rect {
+  float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+  bool Has(Point p) const { return p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1; }
+  Point Nearest(Point p) const {  // just inside
+    const float mx = std::min(3.f, (x1 - x0) / 2), my = std::min(3.f, (y1 - y0) / 2);
+    return {std::clamp(p.x, x0 + mx, x1 - mx), std::clamp(p.y, y0 + my, y1 - my)};
+  }
+  float Distance(Point p) const {
+    return std::hypot(std::max({x0 - p.x, 0.f, p.x - x1}), std::max({y0 - p.y, 0.f, p.y - y1}));
+  }
+};
+
+float LdF(uint32_t a) {
+  const uint32_t v = Ld32(a);
+  float f;
+  memcpy(&f, &v, 4);
+  return f;
+}
+void StF(uint32_t a, float f) {
+  uint32_t v;
+  memcpy(&v, &f, 4);
+  St32(a, v);
+}
+bool IsPointer(uint32_t a) { return a >= 0x40000000 && a < 0xE0000000 && !(a & 3); }
+
+// A call into the game from one of its own functions: the registers are put back.
+// `scratch`: 64 bytes of guest stack for what it writes.
+struct Guest {
+  PPCContext& ctx = CurrentContext();
+  PPCContext saved = ctx;
+  uint32_t scratch = (saved.r1.u32 - 0x200) & ~0xFu;
+  Guest() { ctx.r1.u64 = scratch - 0x200; }
+  ~Guest() { ctx = saved; }
+  uint32_t operator()(uint32_t f, std::initializer_list<uint64_t> args) { return uint32_t(CallGuest(f, args)); }
+};
+
+// ---- taps ----
+
+std::mutex g_mu;
+struct Tap {
+  Point at;
+  Clock::time_point when;
+};
+std::deque<Tap> g_taps;
+constexpr auto kTapLasts = std::chrono::milliseconds(700);  // (not done later, e.g. after a load)
+std::atomic<uint32_t> g_buttons{0};         // pressed for a prompt
+std::atomic<int64_t> g_pressedAt{0};
+std::atomic<uint32_t> g_pressReads{0};
+std::atomic<bool> g_ownPad{false};          // no controller connected: taps have one of their own
+
+// The game's keyboard: what the game thread found (g_mu), and what the app wants done.
+GameKeyboard g_keyboard;
+bool g_keyboardDone = false, g_keyboardCancel = false;
+std::string g_keyboardText;
+
+// The click being given to the engine: one step each frame.
+enum class Step { None, Over, Down, Up, Away };
+Step g_step = Step::None;
+Point g_at;
+bool g_inUpdate = false;
+
+void Press(uint16_t button, uint8_t trigger) {
+  g_pressReads = 0;
+  g_pressedAt = Clock::now().time_since_epoch().count();
+  g_buttons = button | uint32_t(trigger) << 16;
+}
+
+// ---- what is on the screen ----
+
+std::string PackageName(uint32_t pkg) {
+  const uint32_t n = Ld32(pkg + 0xC);
+  return IsPointer(n & ~3u) || (n >= 0x82000000 && n < 0x83200000) ? reinterpret_cast<const char*>(Host(n)) : "";
+}
+
+// The object's box within the group it is in.
+Rect Extents(uint32_t obj) {
+  Guest call;
+  StF(call.scratch, 1e9f), StF(call.scratch + 4, 1e9f);
+  StF(call.scratch + 8, -1e9f), StF(call.scratch + 12, -1e9f);
+  call(0x823FB7B8, {obj, call.scratch});
+  Rect r{LdF(call.scratch), LdF(call.scratch + 4), LdF(call.scratch + 8), LdF(call.scratch + 12)};
+  if (r.x0 > r.x1) std::swap(r.x0, r.x1);
+  if (r.y0 > r.y1) std::swap(r.y0, r.y1);
+  return r;
+}
+
+// Where an entry of a package's mouse list is on the screen.
+Rect MouseRect(uint32_t entry) {
+  const uint32_t obj = Ld32(entry);
+  Rect r = Extents(obj);
+  Guest call;
+  StF(call.scratch, 0), StF(call.scratch + 4, 0);
+  call(0x823FA990, {obj, call.scratch, call.scratch + 4});
+  const float dx = LdF(entry + 4) - LdF(call.scratch), dy = LdF(entry + 8) - LdF(call.scratch + 4);
+  return {r.x0 + dx, r.y0 + dy, r.x1 + dx, r.y1 + dy};
+}
+
+bool Answers(uint32_t obj, uint32_t message) {
+  uint32_t r = Ld32(obj + 0x3C);
+  for (int i = 0; IsPointer(r) && i < 64; i++, r = Ld32(r + 4))
+    if (Ld32(r + 0xC) == message) return true;
+  return false;
+}
+
+// The career map: the hub whose mouse target `obj` is. The targets are hidden on
+// the console, but still follow the hubs. `row`: its row in the map's list.
+uint32_t HubOf(uint32_t obj, uint32_t* row = nullptr) {
+  const uint32_t map = Ld32(kMap);
+  const uint32_t rows = map ? Ld32(map + 0x20) : 0;
+  if (!rows || !obj) return 0;
+  uint32_t r = Ld32(rows);
+  for (int i = 0; r != rows && i < 64; i++, r = Ld32(r)) {
+    const uint32_t list = Ld32(r + 8) + 8;
+    uint32_t n = Ld32(list);
+    for (int k = 0; n != list && k < 64; k++, n = Ld32(n)) {
+      const uint32_t hub = Ld32(n + 8);
+      if (Ld32(hub + 0x38) != obj) continue;
+      if (row) *row = r;
+      return hub;
+    }
+  }
+  return 0;
+}
+
+struct Prompt {
+  uint16_t button;
+  uint8_t trigger;  // 1 left, 2 right
+  Rect rect;
+};
+
+// The button an icon stands for (its texture has the PlayStation's name; the
+// triggers and shoulders are the other way round there).
+bool ButtonOf(uint32_t texture, Prompt* p) {
+  switch (texture) {
+    case Hash("CROSS"): p->button = kPadA; return true;
+    case Hash("TRIANGLE"): p->button = kPadB; return true;
+    case Hash("SQUARE"): p->button = kPadX; return true;
+    case Hash("CIRCLE"): p->button = kPadY; return true;
+    case Hash("START"): p->button = kPadStart; return true;
+    case Hash("L1"): p->trigger = 1; return true;
+    case Hash("R1"): p->trigger = 2; return true;
+    case Hash("L2"): p->button = kPadLShoulder; return true;
+    case Hash("R2"): p->button = kPadRShoulder; return true;
+    case Hash("LS"): p->button = kPadLThumb; return true;
+    case Hash("RS"): p->button = kPadRThumb; return true;
+    default: return false;
+  }
+}
+
+// The button prompts among `obj` and the objects after it: each icon with the
+// label beside it (its text, and the box behind that).
+void FindPrompts(uint32_t obj, Point origin, int depth, std::vector<Prompt>* out) {
+  struct Placed {
+    uint32_t obj;
+    Rect rect;
+  };
+  std::vector<Placed> here;
+  for (int i = 0; IsPointer(obj) && i < 1000; i++, obj = Ld32(obj + 4)) {
+    const uint32_t type = Ld32(obj + 0x18), data = Ld32(obj + 0x2C);
+    if ((type != kImage && type != kString && type != kGroup) || !IsPointer(data)) continue;
+    if ((Ld32(obj + 0x1C) & 1) || Ld32(data + 0xC) < 64) continue;  // hidden, or (nearly) see-through
+    if (type != kGroup) {
+      const Rect e = Extents(obj);
+      here.push_back({obj, {origin.x + e.x0, origin.y + e.y0, origin.x + e.x1, origin.y + e.y1}});
+    } else if (Ld32(obj + 0x60) && depth < 16) {
+      FindPrompts(Ld32(obj + 0x64), {origin.x + LdF(data + 0x1C), origin.y + LdF(data + 0x20)}, depth + 1, out);
+    }
+  }
+  for (const Placed& icon : here) {
+    Prompt p{};
+    if (Ld32(icon.obj + 0x18) != kImage || !ButtonOf(Ld32(icon.obj + 0x24), &p)) continue;
+    p.rect = icon.rect;
+    const float w = p.rect.x1 - p.rect.x0, h = p.rect.y1 - p.rect.y0, middle = (p.rect.y0 + p.rect.y1) / 2;
+    if (w < 8 || h < 8 || w > 80 || h > 80) continue;
+    if (p.rect.x1 < -kWidth / 2 || p.rect.x0 > kWidth / 2 || p.rect.y1 < -kHeight / 2 || p.rect.y0 > kHeight / 2) continue;
+    const Rect alone = p.rect;
+    for (const Placed& o : here) {
+      if (o.obj == icon.obj) continue;
+      const Rect& r = o.rect;
+      if (r.x1 - r.x0 > 300 || r.y1 - r.y0 > h * 1.5f || std::fabs((r.y0 + r.y1) / 2 - middle) > h / 2) continue;
+      if (r.x0 < alone.x0 - 16 || r.x0 > alone.x1 + 12) continue;  // (a label starts at its icon)
+      p.rect.x1 = std::max(p.rect.x1, r.x1);
+    }
+    for (const Placed& o : here) {  // (up to the next button's icon)
+      Prompt other{};
+      if (Ld32(o.obj + 0x18) != kImage || !ButtonOf(Ld32(o.obj + 0x24), &other)) continue;
+      if (o.rect.x0 > alone.x0 + 4 && o.rect.x0 < p.rect.x1 && o.rect.y0 < alone.y1 && o.rect.y1 > alone.y0)
+        p.rect.x1 = std::max(alone.x1, o.rect.x0 - 1);
+    }
+    out->push_back(p);
+  }
+}
+
+// Whether a screen is the one in front: it takes input, from a controller. A
+// screen under a dialog listens to none. (A race's HUD never takes any.)
+bool TakesInput(uint32_t pkg) {
+  return Ld8(pkg + 0x28) && Ld32(pkg + 0x20) && PackageName(pkg).rfind("HUD_", 0) != 0;
+}
+// A movie takes a click too, to be skipped, though it listens to no controller.
+bool IsMovie(uint32_t pkg) { return Ld8(pkg + 0x28) && PackageName(pkg) == "FEAnyMovie.fng"; }
+
+// Gyro steering (gyro.h): a race is driven while a HUD is up and no screen takes input (the pause
+// menu, a race's results, a dialog do). Set at each of the engine's updates.
+std::atomic<bool> g_driving{false};
+void NoteDriving(uint32_t engine) {
+  bool hud = false, menu = false;
+  for (uint32_t p = Ld32(engine + 0xE0); p && !menu; p = Ld32(p + 4)) {
+    menu = TakesInput(p) || IsMovie(p);
+    hud |= PackageName(p).rfind("HUD_", 0) == 0;
+  }
+  g_driving = hud && !menu;
+}
+
+// PS_TOUCH_LOG: what a tap found.
+bool Logging() {
+  static const bool on = getenv("PS_TOUCH_LOG") != nullptr;
+  return on;
+}
+
+constexpr float kReach = 12;  // how far beside a thing a finger still counts (about 9 points)
+
+// A tap, on the game's thread before the menus' update.
+void StartTap(uint32_t engine, Point at) {
+  std::vector<uint32_t> pkgs;
+  std::string names;
+  for (uint32_t p = Ld32(engine + 0xE0); p; p = Ld32(p + 4))
+    if (TakesInput(p) || IsMovie(p)) pkgs.push_back(p), names += " " + PackageName(p);
+  if (pkgs.empty()) {  // a race, loading
+    if (Logging()) PS_LOG("touch", "tap at %.0f, %.0f: no screen takes input", at.x, at.y);
+    return;
+  }
+  g_ownPad = true;  // (only counts while no controller is connected)
+  for (uint32_t p : pkgs)
+    if (PackageName(p) == "Splash.fng") {
+      Press(kPadStart, 0);
+      PS_LOG("touch", "tap at %.0f, %.0f: Start", at.x, at.y);
+      return;
+    }
+  bool keyboard = false;
+  for (uint32_t p : pkgs) keyboard |= PackageName(p) == "Keyboard.fng";
+  std::vector<Prompt> prompts;
+  for (uint32_t p : pkgs) FindPrompts(Ld32(p + 0x4C), {}, 0, &prompts);
+  const Prompt* best = nullptr;
+  for (const Prompt& p : prompts) {
+    if (Logging())
+      PS_LOG("touch", "  prompt %04X %u: %.0f, %.0f to %.0f, %.0f", p.button, p.trigger, p.rect.x0, p.rect.y0, p.rect.x1, p.rect.y1);
+    if (p.rect.Distance(at) <= kReach && (!best || p.rect.Distance(at) < best->rect.Distance(at))) best = &p;
+  }
+  // What the mouse can click, if nothing is right under the finger: the nearest.
+  Point click = at;
+  float nearest = kReach;
+  bool under = false;
+  for (uint32_t p : pkgs) {
+    const uint32_t list = Ld32(p + 0xAC), n = IsPointer(list) ? std::min(Ld32(p + 0xB0), 256u) : 0;
+    for (uint32_t i = 0; i < n; i++) {
+      const uint32_t obj = Ld32(list + i * 16);
+      if (!IsPointer(obj) || ((Ld32(obj + 0x1C) & 1) && !HubOf(obj))) continue;
+      if (!Answers(obj, kPressed) && !Answers(obj, kReleased)) continue;
+      const Rect r = MouseRect(list + i * 16);
+      if (r.x1 - r.x0 > kWidth * 0.7f) continue;  // (what is behind a whole screen or page)
+      const float d = r.Distance(at);
+      if (Logging()) PS_LOG("touch", "  %08X: %.0f, %.0f to %.0f, %.0f", Ld32(obj + 0x10), r.x0, r.y0, r.x1, r.y1);
+      if (d <= 0) under = true;
+      else if (d < nearest) nearest = d, click = r.Nearest(at);
+    }
+  }
+  if (under) click = at;
+  if (keyboard && !(best && best->rect.Has(at))) {  // (its keys aren't the mouse's: the app's own text field)
+    PS_LOG("touch", "tap at %.0f, %.0f: the keyboard", at.x, at.y);
+    std::lock_guard<std::mutex> l(g_mu);
+    g_keyboard.asked++;
+    return;
+  }
+  if (best && (best->rect.Has(at) || !under)) {
+    PS_LOG("touch", "tap at %.0f, %.0f: button %04X %u", at.x, at.y, best->button, best->trigger);
+    Press(best->button, best->trigger);
+    return;
+  }
+  PS_LOG("touch", "tap at %.0f, %.0f: %s%s", at.x, at.y, under ? "on something in" : nearest < kReach ? "beside something in" : "on nothing in", names.c_str());
+  g_at = click;
+  g_step = Step::Over;
+}
+
+// ---- the game's keyboard ----
+
+// Object 82B587B4: the text being typed; +0x27C its box: +4 what kind of text, +8 the
+// text (u16), +0xC room, +0x10 longest, +0x1C cursor.
+constexpr uint32_t kTextInput = 0x82B587B4;
+constexpr uint32_t kTakes = 0x823F97A0;   // (box, character): whether that kind takes it
+constexpr uint32_t kGetText = 0x823F8EF0;  // (): the text, ASCII
+constexpr uint32_t kTextMoved = 0x823F9748, kTextShown = 0x823F9378;  // (box): after a change, as its keys do
+
+uint32_t KeyboardBox(const std::vector<uint32_t>& front) {
+  for (uint32_t p : front)
+    if (PackageName(p) == "Keyboard.fng") {
+      const uint32_t box = Ld32(kTextInput + 0x27C);
+      return IsPointer(box) ? box : 0;
+    }
+  return 0;
+}
+
+void KeyboardFrame(uint32_t engine) {
+  std::vector<uint32_t> front;
+  for (uint32_t p = Ld32(engine + 0xE0); p; p = Ld32(p + 4))
+    if (TakesInput(p)) front.push_back(p);
+  const uint32_t box = KeyboardBox(front);
+  std::unique_lock<std::mutex> l(g_mu);
+  if (!box) {
+    if (g_keyboard.open) PS_LOG("touch", "keyboard closed");
+    g_keyboard.open = g_keyboardDone = g_keyboardCancel = false;
+    return;
+  }
+  if (!g_keyboard.open) {  // just opened: what it has and takes
+    l.unlock();
+    GameKeyboard k;
+    Guest call;
+    const uint32_t text = call(kGetText, {});
+    k.text = text ? reinterpret_cast<const char*>(Host(text)) : "";
+    k.longest = std::min(Ld32(box + 0x10), std::max(Ld32(box + 0xC), 1u) - 1);
+    k.capitals = Ld32(box + 4) == 5;
+    for (int c = 32; c < 127; c++)
+      if (call(kTakes, {box, uint64_t(c)}) & 0xFF) k.takes[c >> 6] |= 1ull << (c & 63);
+    l.lock();
+    k.opened = g_keyboard.opened + 1;
+    k.asked = g_keyboard.asked;
+    k.open = true;
+    g_keyboard = k;
+    PS_LOG("touch", "keyboard opened (kind %u, up to %u): '%s'", Ld32(box + 4), k.longest, k.text.c_str());
+  }
+  if (g_keyboardCancel) {
+    g_keyboardCancel = g_keyboardDone = false;
+    l.unlock();
+    Press(kPadB, 0);
+    return;
+  }
+  if (!g_keyboardDone || g_buttons.load()) return;
+  g_keyboardDone = false;
+  const std::string want = g_keyboardText;
+  const GameKeyboard k = g_keyboard;
+  l.unlock();
+  // Written whole (its keys would play a sound for each letter), then shown, as after a key.
+  const uint32_t text = Ld32(box + 8);
+  uint32_t n = 0;
+  for (char c : want) {
+    if (k.capitals && c >= 'a' && c <= 'z') c = char(c - 32);
+    if (!k.Takes(c) || n >= k.longest) continue;
+    St16(text + 2 * n++, uint8_t(c));
+  }
+  St16(text + 2 * n, 0);
+  St8(box, 0);
+  St32(box + 0x1C, n);
+  {
+    Guest call;
+    call(kTextMoved, {box});
+    call(kTextShown, {box});
+  }
+  PS_LOG("touch", "keyboard: Done with '%s'", std::string(want).c_str());
+  Press(kPadStart, 0);
+}
+
+// ---- menu pages ----
+
+// Page: +0 its functions (+4: takes a controller's message), +0x1C how many
+// rows, +0x20 the highlighted one, +0x24 its item. An option page also: +0x28
+// what is open (1 a slider, 2 a list), +0x30 the list, +0x34 the slider.
+constexpr uint32_t kOptionPageInput = 0x8240BA20;
+
+constexpr uint32_t kSliderLess = 0xBD63B146, kSliderBar = 0x5FF17D71, kSliderMore = 0x41174459;  // (its pieces' names)
+
+void MoveSlider(uint32_t page, uint32_t way) {
+  Guest call;
+  call(kOptionPageInput, {page, way, 0, 0, 0});
+}
+
+// The box of one of the things the mouse can be on (empty if it isn't there).
+Rect RectOf(uint32_t engine, const std::function<bool(uint32_t obj)>& wanted, bool* found) {
+  *found = false;
+  for (uint32_t p = Ld32(engine + 0xE0); p; p = Ld32(p + 4)) {
+    const uint32_t list = Ld32(p + 0xAC), n = TakesInput(p) && IsPointer(list) ? std::min(Ld32(p + 0xB0), 256u) : 0;
+    for (uint32_t i = 0; i < n; i++) {
+      const uint32_t obj = Ld32(list + i * 16);
+      if (!IsPointer(obj) || (Ld32(obj + 0x1C) & 1) || !wanted(obj)) continue;
+      *found = true;
+      return MouseRect(list + i * 16);
+    }
+  }
+  return {};
+}
+
+// Whether the finger is on a row of the open list (which lies over the options below it).
+bool OnList(uint32_t engine) {
+  for (uint32_t row = 1; row <= 5; row++) {
+    bool found;
+    const Rect r = RectOf(engine, [&](uint32_t o) { return Numbered(Ld32(o + 0x10), "LIST_BACKING_1_") == row; }, &found);
+    if (found && r.Has(g_at)) return true;
+  }
+  return false;
+}
+
+// The finger on the slider's bar. Slider: +4 least, +8 most, +0xC step, +0x10
+// value. It moves a step at a time, with what goes with it (the bar, the sound,
+// the setting), so it is put one step away from where the finger is first.
+void SetSlider(uint32_t page, uint32_t bar) {
+  bool found;
+  const Rect r = RectOf(Ld32(Ld32(kFEng)), [&](uint32_t o) { return o == bar; }, &found);
+  if (!found) return;
+  const float part = std::clamp((g_at.x - r.x0) / std::max(r.x1 - r.x0, 1.f), 0.f, 1.f);
+  const uint32_t s = Ld32(page + 0x34);
+  const float least = LdF(s + 4), most = LdF(s + 8), step = LdF(s + 0xC), now = LdF(s + 0x10);
+  if (!(step > 0) || !(most > least)) return;
+  const float to = std::clamp(least + std::round(part * (most - least) / step) * step, least, most);
+  if (std::fabs(to - now) < step / 2) return;
+  if (Logging()) PS_LOG("touch", "  slider %.3f to %.3f (%.3f to %.3f by %.3f)", now, to, least, most, step);
+  StF(s + 0x10, to > now ? to - step : to + step);
+  MoveSlider(page, to > now ? kRight : kLeft);
+}
+}  // namespace
+
+namespace rt {
+void TouchTap(double x, double y, double w, double h) {
+  if (!(w > 0) || !(h > 0)) return;
+  const double unit = std::max(kWidth / w, kHeight / h);  // (the picture's fit: bars beside or above it)
+  std::lock_guard<std::mutex> l(g_mu);
+  if (g_taps.size() < 4) g_taps.push_back({{float((x - w / 2) * unit), float((y - h / 2) * unit)}, Clock::now()});
+}
+
+PadState TouchPad(uint32_t user, const PadState& pad) {
+  if (user != 0) return pad;
+  PadState s = pad;
+  if (s.connected) g_ownPad = false;
+  else if (g_ownPad.load()) s.connected = true;
+  else return s;
+  if (const uint32_t b = g_buttons.load()) {
+    s.buttons |= uint16_t(b);
+    if ((b >> 16) == 1) s.leftTrigger = 255;
+    if ((b >> 16) == 2) s.rightTrigger = 255;
+    // Held long enough for a few of the game's readings.
+    const auto held = Clock::duration(Clock::now().time_since_epoch().count() - g_pressedAt.load());
+    if ((++g_pressReads >= 4 && held > std::chrono::milliseconds(100)) || held > std::chrono::seconds(3)) g_buttons = 0;
+  }
+  return s;
+}
+
+GameKeyboard KeyboardState() {
+  std::lock_guard<std::mutex> l(g_mu);
+  return g_keyboard;
+}
+
+void KeyboardDone(const std::string& text) {
+  std::lock_guard<std::mutex> l(g_mu);
+  g_keyboardText = text;
+  g_keyboardDone = g_keyboard.open;
+}
+
+void KeyboardCancel() {
+  std::lock_guard<std::mutex> l(g_mu);
+  g_keyboardCancel = g_keyboard.open;
+}
+
+bool Driving() { return g_driving.load(std::memory_order_relaxed); }
+
+void TouchReset() {
+  g_driving = false;
+  std::lock_guard<std::mutex> l(g_mu);
+  g_keyboard = {};
+  g_keyboardDone = g_keyboardCancel = false;
+  g_taps.clear();
+  g_buttons = 0;
+  g_ownPad = false;
+  g_step = Step::None;
+  g_inUpdate = false;
+}
+}  // namespace rt
+
+#ifndef __APPLE__
+// Desktop tests: PS_TOUCH="<seconds>:<x>:<y>,..." taps there (in the engine's units).
+static void ScriptedTaps() {
+  struct Scripted {
+    double t;
+    float x, y;
+  };
+  static std::vector<Scripted> taps = [] {
+    std::vector<Scripted> v;
+    for (const char* s = getenv("PS_TOUCH"); s && *s;) {
+      Scripted t{};
+      if (sscanf(s, "%lf:%f:%f", &t.t, &t.x, &t.y) == 3) v.push_back(t);
+      s = strchr(s, ',');
+      if (s) s++;
+    }
+    return v;
+  }();
+  static const Clock::time_point t0 = Clock::now();
+  const double now = std::chrono::duration<double>(Clock::now() - t0).count();
+  while (!taps.empty() && now >= taps.front().t) {
+    TouchTap(kWidth / 2 + taps.front().x, kHeight / 2 + taps.front().y, kWidth, kHeight);
+    taps.erase(taps.begin());
+  }
+  // PS_KEYBOARD="<seconds>:<text>,..." types that in the game's keyboard and presses Done
+  // (or "<seconds>:-" for Cancel), as the app's text field does.
+  static std::vector<std::pair<double, std::string>> typed = [] {
+    std::vector<std::pair<double, std::string>> v;
+    for (const char* s = getenv("PS_KEYBOARD"); s && *s;) {
+      const char* end = strchr(s, ',');
+      const std::string item(s, end ? end : s + strlen(s));
+      if (const size_t colon = item.find(':'); colon != item.npos)
+        v.push_back({atof(item.c_str()), item.substr(colon + 1)});
+      s = end ? end + 1 : nullptr;
+    }
+    return v;
+  }();
+  while (!typed.empty() && now >= typed.front().first) {
+    if (typed.front().second == "-") KeyboardCancel();
+    else KeyboardDone(typed.front().second);
+    typed.erase(typed.begin());
+  }
+}
+#endif
+
+// The menu engine's update, once a frame: (engine, time).
+PPC_FUNC_IMPL(__imp__sub_824D36B8);
+PPC_FUNC(sub_824D36B8) {
+  const uint32_t engine = ctx.r3.u32;
+#ifndef __APPLE__
+  ScriptedTaps();
+#endif
+  if (Logging()) {
+    static std::string last;
+    std::string now;
+    for (uint32_t p = Ld32(engine + 0xE0); p; p = Ld32(p + 4))
+      now += " " + PackageName(p) + (TakesInput(p) ? "*" : "") + (Ld32(p + 0x20) ? "+" : "");
+    if (now != last) PS_LOG("touch", "screens:%s", now.c_str());
+    last = now;
+  }
+  KeyboardFrame(engine);
+  NoteDriving(engine);
+  if (g_step == Step::None) {
+    Point at;
+    bool tap = false;
+    {
+      std::lock_guard<std::mutex> l(g_mu);
+      while (!g_taps.empty() && Clock::now() - g_taps.front().when > kTapLasts) g_taps.pop_front();
+      if (!g_taps.empty() && !g_buttons.load()) at = g_taps.front().at, g_taps.pop_front(), tap = true;
+    }
+    if (tap) StartTap(engine, at);
+  }
+  // The mouse is only there for the click: without one the engine runs as on the console.
+  const bool click = g_step != Step::None;
+  if (click) St8(engine + 1, 1);
+  g_inUpdate = click;
+  __imp__sub_824D36B8(ctx, base);
+  g_inUpdate = false;
+  if (!click) return;
+  g_step = g_step == Step::Away ? Step::None : Step(int(g_step) + 1);
+  if (g_step == Step::None) St8(engine + 1, 0);
+}
+
+// Where the mouse is (empty on the console): (this, { s16 x, y, wheel; u16 buttons }).
+PPC_FUNC_IMPL(__imp__sub_823FE820);
+PPC_FUNC(sub_823FE820) {
+  if (!g_inUpdate) return __imp__sub_823FE820(ctx, base);
+  const uint32_t info = ctx.r4.u32;
+  const bool away = g_step == Step::Away;
+  St16(info, uint16_t(int16_t(away ? -5000 : std::lround(g_at.x))));
+  St16(info + 2, uint16_t(int16_t(away ? -5000 : std::lround(g_at.y))));
+  St16(info + 4, 0);
+  St16(info + 6, g_step == Step::Down ? 1 : 0);
+}
+
+// Whether the mouse can be on an object: the map's targets too, though hidden.
+PPC_FUNC_IMPL(__imp__sub_823FE830);
+PPC_FUNC(sub_823FE830) {
+  const uint32_t obj = ctx.r4.u32;
+  __imp__sub_823FE830(ctx, base);
+  if (g_inUpdate && !ctx.r3.u32 && HubOf(obj)) ctx.r3.u64 = 1;
+}
+
+// A message is queued: (engine, message, from, package, to, controllers). The
+// mouse's come from no controller, which the console's screens don't listen to.
+PPC_FUNC_IMPL(__imp__sub_824D50C8);
+PPC_FUNC(sub_824D50C8) {
+  const uint32_t from = uint32_t(ctx.lr);
+  if (g_inUpdate && from > 0x824D4778 && from < 0x824D4A74 && ctx.r8.u32 == 0) ctx.r8.u64 = 1;
+  __imp__sub_824D50C8(ctx, base);
+}
+
+// The career map's messages: (screen, message, object, ...). The first tap on a
+// hub goes to it, as the stick does, the second opens it.
+PPC_FUNC_IMPL(__imp__sub_8279DA30);
+PPC_FUNC(sub_8279DA30) {
+  uint32_t row = 0;
+  if (ctx.r4.u32 == kReleased) {
+    if (const uint32_t hub = HubOf(ctx.r5.u32, &row)) {
+      const uint32_t map = Ld32(kMap);
+      if (Ld32(map + 0x24) != hub) {
+        Guest call;
+        St32(call.scratch, row);
+        call(0x827A0530, {map, call.scratch, hub});
+        call(0x82449508, {Ld32(kSound), 7});
+      } else {
+        ctx.r4.u64 = kAccept;
+        ctx.r5.u64 = 0;
+      }
+    }
+  }
+  __imp__sub_8279DA30(ctx, base);
+}
+
+// A menu's messages: (screen, message, object, ...); +0x20 its open pages, the
+// last one on top. A tap on a row highlights it and accepts, as the stick and A do.
+PPC_FUNC_IMPL(__imp__sub_824088F0);
+PPC_FUNC(sub_824088F0) {
+  const uint32_t screen = ctx.r3.u32, obj = ctx.r5.u32;
+  if (ctx.r4.u32 != kPressed || !IsPointer(obj)) return __imp__sub_824088F0(ctx, base);
+  const uint32_t pages = screen + 0x20;
+  const uint32_t page = Ld32(pages) != pages && Ld32(pages + 4) ? Ld32(pages + 4) - 4 : 0;
+  if (!page) return __imp__sub_824088F0(ctx, base);
+  const bool options = Ld32(Ld32(page) + 4) == kOptionPageInput;
+  const uint32_t name = Ld32(obj + 0x10);
+  const uint32_t open = options ? Ld32(page + 0x28) : 0;
+  if (Logging()) PS_LOG("touch", "  %08X in a page of %u, at %u, options %d open %u", name, Ld32(page + 0x1C), Ld32(page + 0x20), options, open);
+  const PPCContext message = ctx;
+  auto send = [&](uint32_t what) {  // to the screen, as from the controller
+    ctx = message;
+    ctx.r4.u64 = what;
+    ctx.r5.u64 = 0;
+    __imp__sub_824088F0(ctx, base);
+  };
+  const uint32_t row = Numbered(name, options ? "OPTION_GROUP_" : "ITEM_GROUP_");
+  if (open == 1) {
+    if (name == kSliderLess || name == kSliderMore) return MoveSlider(page, name == kSliderLess ? kLeft : kRight);
+    if (name == kSliderBar) return SetSlider(page, obj);
+  }
+  if (open == 2) {
+    if (const uint32_t choice = Numbered(name, "LIST_BACKING_1_")) {
+      {
+        Guest call;
+        call(0x824225A0, {Ld32(page + 0x30), choice - 1, uint64_t(-1)});
+      }
+      return send(kAccept);
+    }
+    if (OnList(Ld32(Ld32(kFEng)))) return;
+  }
+  if (row && row <= Ld32(page + 0x1C)) {
+    if (open) {  // the value being changed is taken; on its own row that's all
+      send(kAccept);
+      if (row == Ld32(page + 0x20) + 1) return;
+    }
+    if (Ld32(page + 0x20) != row - 1) {
+      Guest call;
+      call(0x82409D08, {page, row - 1, 0});
+    }
+    return send(kAccept);
+  }
+  __imp__sub_824088F0(ctx, base);
+}

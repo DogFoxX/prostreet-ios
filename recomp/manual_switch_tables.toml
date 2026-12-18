@@ -1,0 +1,23 @@
+# Jump tables XenonAnalyse doesn't detect, appended to its output by tools/recomp.py.
+# Both are byte-offset tables: lbzx r0,(table),idx ; target = (lis/addi base) + r0 ; bctr.
+# Only the leading, stride-aligned entries are real; later bytes belong to neighbouring tables.
+
+# Table 0x82071C58 (index r10 = r8 & 0x3F; the game only uses 0..8), cases 0xC apart.
+[[switch]]
+base = 0x82891420
+r = 10
+default = 0x828914AC
+labels = [
+    0x82891448, 0x82891454, 0x82891460, 0x8289146C, 0x82891478,
+    0x82891484, 0x82891490, 0x8289149C, 0x828914AC,
+]
+
+# Table 0x82071A98 (index r3, no bounds check), 12 cases 0x10 apart.
+[[switch]]
+base = 0x828BB6C8
+r = 3
+default = 0x828BB7A0
+labels = [
+    0x828BB6F0, 0x828BB700, 0x828BB710, 0x828BB720, 0x828BB730, 0x828BB740,
+    0x828BB750, 0x828BB760, 0x828BB770, 0x828BB780, 0x828BB790, 0x828BB7A0,
+]

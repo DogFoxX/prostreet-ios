@@ -1,0 +1,343 @@
+# XenonRecomp config for the US default.xex with Title Update 2 applied (Title 45410822, Media 23801945),
+# the only build the app runs. tools/tu2.py writes the patched default.xex to out/private/tu2;
+# generated code goes to out/recomp/ppc.
+[main]
+file_path = "../out/private/tu2/default.xex"
+out_directory_path = "../out/recomp/ppc"
+switch_table_file_path = "../out/recomp/switch_tables.toml"
+
+skip_lr = false
+skip_msr = false
+ctr_as_local = false
+xer_as_local = false
+reserved_as_local = false
+cr_as_local = false
+non_argument_as_local = false
+non_volatile_as_local = false
+
+# Register save/restore helpers (found by byte pattern in .text)
+restgprlr_14_address = 0x82A4A8B0
+savegprlr_14_address = 0x82A4A860
+restfpr_14_address = 0x82A4AF2C
+savefpr_14_address = 0x82A4AEE0
+restvmx_14_address = 0x82A4CCF8
+savevmx_14_address = 0x82A4CA60
+restvmx_64_address = 0x82A4CD8C
+savevmx_64_address = 0x82A4CAF4
+
+# Hand-written routines whose jump tables jump backwards into their own earlier
+# code, which per-entry analysis can't size. Bounds come from .pdata neighbours
+# and the entry points actually referenced (bl targets / pointer tables).
+functions = [
+    { address = 0x82677BF0, size = 0x10B8 }, # ends at .pdata 82678CA8
+    { address = 0x82742C00, size = 0x508 },  # next entry 82743108
+    # Leaf routines (no .pdata) with an unreachable "b" after another branch. The
+    # analysis took that gap for their end, and a jump across it became a bare
+    # return. In 8256BB40 that was its loop: looking up any track record but the
+    # first returned the table's own address, and the race's results were written
+    # over the next heap block (the "AllocationHeader->Magic is clobbered" crash).
+    { address = 0x8256BB40, size = 0xC0 },   # blr at 8256BBFC
+    { address = 0x823BA7E8, size = 0xC4 },   # blr at 823BA8A8
+    { address = 0x823BA930, size = 0x90 },   # blr at 823BA9BC
+    { address = 0x82589278, size = 0xC4 },   # blr at 82589338
+    { address = 0x825894D0, size = 0xC4 },   # blr at 82589590
+    { address = 0x82A70378, size = 0xC0 },   # blr at 82A70434
+    # Leaf routines cut at a conditional return or a branch to the next instruction.
+    # 82A4AE40 is memset: it left the last 1 or 2 bytes unset when length % 4 is 2
+    # or 3, which garbled the last car in each DLC list (Veyron, McLaren F1, SL65).
+    # 825C6FD8 returned before storing the on/off flag it sets (+738).
+    { address = 0x82A4AE40, size = 0xA0 },   # blr at 82A4AEDC
+    { address = 0x825C6FD8, size = 0xB8 },   # blr at 825C708C
+]
+
+# Aspect Ratio "fill" (src/runtime/aspect.cpp).
+[[midasm_hook]]
+name = "PsProjectionScale"
+address = 0x821DEDA4
+registers = ["f5", "r7"]
+
+[[midasm_hook]]
+name = "PsFrontEndScale"
+address = 0x822849A8
+registers = ["f13"]
+
+# A front-end quad's corners, written (Fill: pieces past the 16:9 edges).
+[[midasm_hook]]
+name = "PsFrontEndQuad"
+address = 0x822666EC
+registers = ["r3"]
+
+# The rear-view mirror / picture-in-picture quad.
+[[midasm_hook]]
+name = "PsScreenQuad"
+address = 0x82276CC4
+registers = ["f1", "f2", "f3", "f4"]
+
+# Game time ticks (src/runtime/game_speed.cpp).
+[[midasm_hook]]
+name = "PsGameTicks"
+address = 0x825E951C
+registers = ["r30"]
+
+# Brake lights with any brake (src/runtime/fixes.cpp).
+[[midasm_hook]]
+name = "PsBrakeLightThreshold"
+address = 0x8262EA74
+registers = ["f0"]
+
+# TU2 shadow-map allocation and projection. Keep the render and sampled
+# texture at the same dimensions as the viewport table (runtime/shadow.cpp).
+[[midasm_hook]]
+name = "PsShadowSurfaceSize"
+address = 0x8226FB68
+registers = ["r30"]
+
+[[midasm_hook]]
+name = "PsShadowTextureSize"
+address = 0x8226FC78
+registers = ["r3", "r4"]
+
+[[midasm_hook]]
+name = "PsShadowTexelOffset"
+address = 0x8226E254
+registers = ["f0"]
+
+[[midasm_hook]]
+name = "PsReflectionViewportSizes"
+address = 0x8225C5DC
+registers = []
+
+[[midasm_hook]]
+name = "PsSkipCubeRefresh"
+address = 0x822654C8
+registers = ["r1"]
+jump_address_on_true = 0x822656C0
+
+# The main thread has set the frame flag (82C31FCC) for RenderThread: wake it
+# (runtime/waits.cpp). Right after the stw at 8225D65C.
+[[midasm_hook]]
+name = "PsFrameFlagSet"
+address = 0x8225D660
+registers = []
+
+# The same handoff, in the order the Xbox CPU shows it to the other core
+# (runtime/waits.cpp, PsFrameHandoffRelease): the queue's reset before the frame
+# flag (8225D65C), and the frame's last commands before the queue's "no more
+# this frame" byte (+8; 8225D678, and 8225D004 in the routine that only sets it).
+[[midasm_hook]]
+name = "PsFrameHandoffRelease"
+address = 0x8225D65C
+registers = []
+
+[[midasm_hook]]
+name = "PsFrameHandoffRelease"
+address = 0x8225D678
+registers = []
+
+[[midasm_hook]]
+name = "PsFrameHandoffRelease"
+address = 0x8225D004
+registers = []
+
+# Render command queue (header 82B51F4C, run by RenderThread in sub_825E9D68
+# while the main thread is still adding to it). The game publishes an entry
+# with plain stores: payload, function pointer and size, then the write pointer
+# (+0x14), then the count (+0). The Xbox CPU makes them visible to the other
+# core in that order; ARM need not, and the RenderThread then called through a
+# stale function pointer (0.0.9 b1, two device crashes: guest lr 825E9DC8,
+# call through 0). Release before every write-pointer store, acquire before the
+# RenderThread reads an entry (runtime/waits.cpp).
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x822626E4
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x82262744
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x822627C8
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x82262894
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x82262A9C
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x82262CBC
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x82262D4C
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x82262E54
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x82262EE4
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x82262FDC
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x82263078
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x82263168
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x82263200
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x822632B4
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x8226335C
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x82263404
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x82263500
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x8226359C
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x8226368C
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x8226372C
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x822637DC
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x8226386C
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x822638F4
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x82263AA8
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x82263C1C
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x82263CB8
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x82263E34
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x82263F04
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x82264018
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x822640C0
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x82264290
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x82264790
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x822647FC
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x82264930
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x8226536C
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x822654A4
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x82265570
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueuePublish"
+address = 0x825E9D58
+registers = []
+
+[[midasm_hook]]
+name = "PsRenderQueueAcquire"
+address = 0x825E9DB8
+registers = []

@@ -1,0 +1,24 @@
+# Copy this file to toolchain.yml (at the project root, or anywhere with --toolchains <file>)
+# and fill in where things are on your machine. toolchain.yml isn't committed.
+# Relative paths are relative to the file itself. BUILD.md (docs/BUILD.md) says where to get each.
+
+game:
+  # Your own copy of the game: the US Xbox 360 disc image (Title ID 45410822, Media ID 23801945).
+  iso: D:/ProStreet/Need for Speed - ProStreet (USA) (En,Es).iso
+  # Title Update 2: a zip with the title-update packages, or the package for the US disc itself.
+  tu2: D:/ProStreet/TU2.zip
+
+# The folder with the HD texture mods' downloads, as they came (built into the app's HD packs):
+#   HD UI (nfsmods.xyz/mod/3651): its zip
+#   HD Liveries (nfsmods.xyz/mod/4498): the archive its download link gives (.zip, .rar or .7z),
+#   or the folder it unpacks to; its 2048 set is used
+mods: D:/ProStreet/mods
+
+toolchains:
+  ios_sdk: toolchain/sdk/iPhoneOS27.2.sdk       # from Xcode, with tools/extract_sdk.py
+  xenonrecomp: toolchain/XenonRecomp             # git clone, commit ddd128b, with submodules
+  ffmpeg: toolchain/ffmpeg                       # git clone, tag n9.1
+  llvm: C:/Program Files/LLVM/bin
+  visual_studio: C:/Program Files (x86)/Microsoft Visual Studio/18/BuildTools
+  git_bash: C:/Program Files/Git/bin/bash.exe
+  7zip: C:/Program Files/7-Zip/7z.exe

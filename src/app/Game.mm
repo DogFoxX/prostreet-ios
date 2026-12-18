@@ -1,0 +1,2673 @@
+#import "Game.h"
+
+#import <CoreHaptics/CoreHaptics.h>
+#import <GameController/GameController.h>
+#import <QuartzCore/QuartzCore.h>
+#import <mach/mach.h>
+#import <os/proc.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+#include <string>
+#import <sys/resource.h>
+
+#import "Audio.h"
+#import "Gyro.h"
+#import "Shared.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <mutex>
+#include <deque>
+#include <vector>
+
+#include "../core/content.h"
+#include "../core/iso.h"
+#include "../core/log.h"
+#include "../core/profiles.h"
+#include "../gpu/gpu.h"
+#include "../gpu/phases.h"
+
+namespace rt {
+extern uint8_t* g_base;  // guest address space (runtime/memory.cpp)
+}
+#include "../runtime/aspect.h"
+#include "../runtime/boot.h"
+#include "../runtime/files.h"
+#include "../runtime/game_speed.h"
+#include "../runtime/gpu.h"
+#include "../runtime/gyro.h"
+#include "../runtime/input.h"
+#include "../runtime/cheats.h"
+#include "../runtime/hd_textures.h"
+#include "../runtime/mods.h"
+#include "../runtime/pause.h"
+#include "../runtime/profile.h"
+#include "../runtime/reflections.h"
+#include "../runtime/shadow.h"
+#include "../runtime/threads.h"
+#include "../runtime/title_update.h"
+#include "../runtime/touch_ui.h"
+
+// The cheats that are switched on (launcher's Cheats tab, in-game menu).
+static void ReadCheatSwitches(PSSettings* st, rt::CheatChoice& cheats) {
+  cheats.infiniteCash = [st cheat:@"infiniteCash"];
+  cheats.infiniteNitrous = [st cheat:@"infiniteNitrous"];
+  cheats.nitrousRefill = [st cheat:@"nitrousRefill"];
+  cheats.noDamage = [st cheat:@"noDamage"];
+  cheats.neverBlowEngine = [st cheat:@"neverBlowEngine"];
+  cheats.infiniteMarkers = [st cheat:@"infiniteMarkers"];
+  cheats.maxGrip = [st cheat:@"maxGrip"];
+  cheats.unlockCars = [st cheat:@"unlockCars"];
+  cheats.unlockEverything = [st cheat:@"unlockEverything"];
+  cheats.codeRewards = [st cheat:@"codeRewards"];
+}
+
+static gpu::AntiAliasing RendererAA(NSString* mode) {
+  using AA = gpu::AntiAliasing;
+  if ([mode isEqualToString:@"bilinear"]) return AA::kBilinear;
+  if ([mode isEqualToString:@"fxaa"]) return AA::kFxaa;
+  if ([mode isEqualToString:@"taa"]) return AA::kTaa;
+  if ([mode isEqualToString:@"smaa"]) return AA::kSmaa;
+  if ([mode isEqualToString:@"msaa2x"]) return AA::kGame;
+  if ([mode isEqualToString:@"msaa4x"]) return AA::kMsaa4;
+  return AA::kOff;
+}
+
+#pragma mark - Frame-time graph
+
+// Frame time over the last 15 s, x by sample time; the scale grows to the
+// largest sample (at least 16.7 ms). Gaps of more than 1 s break the line.
+@interface PSGraph : UIView
+@property(nonatomic, readonly) double maximum;
+- (void)addSample:(double)ms atTime:(CFTimeInterval)time;
+@end
+
+@implementation PSGraph {
+  std::deque<std::pair<CFTimeInterval, double>> _samples;
+}
+- (void)addSample:(double)ms atTime:(CFTimeInterval)time {
+  while (!_samples.empty() && time - _samples.front().first > 15) _samples.pop_front();
+  _samples.emplace_back(time, ms);
+  _maximum = 16.7;
+  for (auto& s : _samples) _maximum = std::max(_maximum, s.second);
+  [self setNeedsDisplay];
+}
+- (void)drawRect:(CGRect)r {
+  CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
+  UIBezierPath* grid = [UIBezierPath bezierPath];
+  for (int i = 0; i < 3; i++) {
+    CGFloat y = 1 + (h - 2) * i / 2;
+    [grid moveToPoint:CGPointMake(0, y)];
+    [grid addLineToPoint:CGPointMake(w, y)];
+  }
+  [[UIColor colorWithWhite:1 alpha:0.18] setStroke];
+  [grid stroke];
+  if (_samples.empty()) return;
+  UIBezierPath* line = [UIBezierPath bezierPath];
+  double end = _samples.back().first, last = 0;
+  for (auto& [t, ms] : _samples) {
+    if (ms <= 0) {
+      last = 0;
+      continue;
+    }
+    CGPoint p = CGPointMake(w * (1 - (end - t) / 15), h - 1 - (h - 2) * ms / _maximum);
+    if (last > 0 && t - last <= 1) [line addLineToPoint:p];
+    else [line moveToPoint:p];
+    last = t;
+  }
+  line.lineWidth = 2;
+  [PS_PRIMARY setStroke];
+  [line stroke];
+}
+@end
+
+#pragma mark - Overlay
+
+// Everything drawn over the game sits on this flat #1e1e1e. (Glass and blur
+// re-read and filter the moving picture behind them on every frame.) How much
+// of the game shows through is each one's own: the FPS counter and performance
+// overlay follow the Background Opacity setting, the gear (while its menu is
+// closed) fades as a whole, the temperature warning's is see-through, the menu's
+// and the other messages' opaque.
+static UIColor* PSOverlayBackground(CGFloat opacity) {
+  return [UIColor colorWithRed:0x1e / 255.0 green:0x1e / 255.0 blue:0x1e / 255.0 alpha:opacity];
+}
+static const CGFloat kHeatOpacity = 0.6;     // the temperature warning's background
+static const CGFloat kGearDimmed = 0.4;      // the gear, once the quit hint has gone
+
+static NSString* ThermalName() {
+  switch (NSProcessInfo.processInfo.thermalState) {
+    case NSProcessInfoThermalStateNominal: return @"Nominal";
+    case NSProcessInfoThermalStateFair: return @"Fair";
+    case NSProcessInfoThermalStateSerious: return @"Serious";
+    case NSProcessInfoThermalStateCritical: return @"Critical";
+  }
+  return @"Unavailable";
+}
+
+// [perf] log: what besides the game decides how warm the device gets, so runs
+// can be compared: charging, battery level, screen brightness, Low Power Mode
+// (which also holds the screen to 60 Hz) and the rate the screen runs at.
+static std::string DeviceConditions(CADisplayLink* link) {
+  UIDevice* dev = UIDevice.currentDevice;
+  const char* power = "power unknown";
+  switch (dev.batteryState) {
+    case UIDeviceBatteryStateUnplugged: power = "on battery"; break;
+    case UIDeviceBatteryStateCharging: power = "charging"; break;
+    case UIDeviceBatteryStateFull: power = "plugged in, full"; break;
+    case UIDeviceBatteryStateUnknown: break;
+  }
+  char b[200];
+  int n = snprintf(b, sizeof b, "%s, battery %.0f%%, brightness %.0f%%, Low Power Mode %s, screen up to %ld Hz", power,
+                   dev.batteryLevel * 100.0, UIScreen.mainScreen.brightness * 100.0,
+                   NSProcessInfo.processInfo.lowPowerModeEnabled ? "on" : "off", (long)UIScreen.mainScreen.maximumFramesPerSecond);
+  const double step = link.targetTimestamp - link.timestamp;
+  if (step > 0) snprintf(b + n, sizeof b - n, ", display link at %.0f Hz", 1.0 / step);
+  return b;
+}
+
+// The overlay's plain-word version of iOS's thermal state (iOS gives no
+// temperature, only these four states) and its colour.
+static NSString* ThermalLabel(UIColor** color) {
+  switch (NSProcessInfo.processInfo.thermalState) {
+    case NSProcessInfoThermalStateNominal:
+      *color = nil;  // (the overlay's own colour)
+      return @"Normal";
+    case NSProcessInfoThermalStateFair:
+      *color = [UIColor colorWithRed:1.0 green:0.84 blue:0.25 alpha:1];  // yellow
+      return @"Warm";
+    case NSProcessInfoThermalStateSerious:
+      *color = [UIColor colorWithRed:1.0 green:0.55 blue:0.15 alpha:1];  // orange
+      return @"Hot (Throttling)";
+    case NSProcessInfoThermalStateCritical:
+      *color = [UIColor colorWithRed:1.0 green:0.27 blue:0.23 alpha:1];  // red
+      return @"Critical";
+  }
+  *color = nil;
+  return @"—";
+}
+
+static double FootprintMiB() {
+  task_vm_info_data_t vm{};
+  mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+  if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &n) != KERN_SUCCESS || n < TASK_VM_INFO_REV1_COUNT)
+    return -1;
+  return vm.phys_footprint / 1048576.0;
+}
+
+static double ProcessCpuSeconds() {
+  rusage u{};
+  if (getrusage(RUSAGE_SELF, &u) != 0) return -1;
+  return u.ru_utime.tv_sec + u.ru_utime.tv_usec / 1e6 + u.ru_stime.tv_sec + u.ru_stime.tv_usec / 1e6;
+}
+
+// The performance overlay (DESIGN.md: Performance overlay; the design:
+// overlay-example.png, drawn on a 1311x603 screenshot = 1.5x the phone's
+// 874x402 points, so its sizes are design pixels x 2/3). Monospaced
+// text. Minimal: temperature, FPS (with the session's min/max/avg) and frame
+// time. Detailed adds the render size, upscaling, memory, GPU time
+// and CPU use, and the frame-time graph. FPS and frame time are over the last
+// second, as the frame count and the average spacing of the frames shown in
+// it. Held (half a second, the system's long press), it can be dragged.
+// Text: 11 design pixels (7.3 pt), the FPS 18 (12 pt); the heights are the design's.
+static const CGFloat kOv = 2.0 / 3.0;  // design pixels to points
+
+static UILabel* OverlayLabel(CGFloat designPx, UIFontWeight weight, UIColor* color, NSTextAlignment align) {
+  UILabel* l = [UILabel new];
+  l.font = [UIFont monospacedSystemFontOfSize:designPx * kOv weight:weight];
+  l.textColor = color;
+  l.textAlignment = align;
+  return l;
+}
+
+static NSString* GiB(double bytes) {
+  return [NSString stringWithFormat:@"%.2f", bytes / 1073741824.0];
+}
+
+@implementation PSPerfOverlay {
+  __weak UIView* _host;
+  UILabel* _counter;
+  UIView* _panel;
+  UILabel* _dragHint;
+  NSArray<NSString*>* _keys;  // Visible stat rows in display order.
+  NSMutableArray<UILabel*>* _names;
+  NSMutableArray<UILabel*>* _values;
+  UILabel* _fps;
+  NSMutableArray<UILabel*>* _rangeNames;   // Min, Max, Avg
+  NSMutableArray<UILabel*>* _rangeValues;
+  UILabel* _ftName;
+  UILabel* _ftValue;
+  PSGraph* _graph;
+  NSString* _resolution;
+  NSString* _upscaled;  // nil: upscaling is off
+  NSTimer* _timer;
+  BOOL _anchorRight, _dragged;
+  CGPoint _want;  // dragged (or saved) origin; the shown frame is clamped on screen
+  CGPoint _grab;  // while dragging: the finger's place in the panel
+  std::deque<CFTimeInterval> _stamps;  // presentation times within the last second
+  CFTimeInterval _lastSample;
+  double _lastCpu;
+  uint64_t _lastGpuUs, _lastGpuFrames;
+  double _minFps, _maxFps;  // Session extrema; Avg uses only the current refresh interval.
+}
+
+- (instancetype)initInView:(UIView*)host {
+  return [self initInView:host below:nil];
+}
+
+- (instancetype)initInView:(UIView*)host below:(UIView*)below {
+  if (!(self = [super initWithFrame:CGRectZero])) return nil;
+  _host = host;
+  _lastCpu = -1;
+  PSSettings* s = PSSettings.shared;
+  NSString* mode = s.performanceOverlay;
+  _anchorRight = [s.fpsCounterPosition isEqualToString:@"right"];
+  _dragged = s.overlayMoved;  // a dragged position is kept between sessions
+  UIView* add = nil;
+
+  if (![mode isEqualToString:@"off"]) {
+    BOOL graph = [s showsOverlayMetric:@"Frame Time Graph"];
+    BOOL frameTime = [s showsOverlayMetric:@"Frame Time"];
+    NSMutableArray* rows = [NSMutableArray array];
+    for (NSString* metric in @[ @"Internal Resolution", @"MetalFX Upscaling", @"RAM Usage",
+                                @"Temperature", @"GPU Time", @"CPU Usage" ]) {
+      if ([s showsOverlayMetric:metric]) [rows addObject:metric];
+      if ([metric isEqualToString:@"Temperature"] && frameTime && !graph) [rows addObject:@"Frame Time"];
+    }
+    _keys = rows;
+    [self readSizes];
+    _panel = [UIView new];
+    _panel.layer.cornerRadius = 12 * kOv;
+    _panel.clipsToBounds = YES;
+    UIView* c = _panel;
+    _names = [NSMutableArray array];
+    _values = [NSMutableArray array];
+    for (NSString* k in _keys) {
+      UILabel* n = OverlayLabel(11, UIFontWeightRegular, UIColor.whiteColor, NSTextAlignmentLeft);
+      n.text = k;
+      UILabel* v = OverlayLabel(11, UIFontWeightRegular, UIColor.whiteColor, NSTextAlignmentRight);
+      [c addSubview:n];
+      [c addSubview:v];
+      [_names addObject:n];
+      [_values addObject:v];
+    }
+    if ([s showsOverlayMetric:@"FPS Counter"]) {
+      _fps = OverlayLabel(18, UIFontWeightSemibold, PS_PRIMARY, NSTextAlignmentLeft);
+      [c addSubview:_fps];
+      _rangeNames = [NSMutableArray array];
+      _rangeValues = [NSMutableArray array];
+      for (NSString* t in @[ @"Min", @"Max", @"Avg" ]) {
+        UILabel* n = OverlayLabel(11, UIFontWeightRegular, UIColor.whiteColor, NSTextAlignmentLeft);
+        n.text = t;
+        UILabel* v = OverlayLabel(11, UIFontWeightRegular, PS_PRIMARY, NSTextAlignmentLeft);
+        [c addSubview:n];
+        [c addSubview:v];
+        [_rangeNames addObject:n];
+        [_rangeValues addObject:v];
+      }
+    }
+    if (frameTime && graph) {
+      _ftName = OverlayLabel(11, UIFontWeightRegular, UIColor.whiteColor, NSTextAlignmentLeft);
+      _ftName.text = @"Frame Time";
+      _ftValue = OverlayLabel(11, UIFontWeightRegular, UIColor.whiteColor, NSTextAlignmentRight);
+      [c addSubview:_ftName];
+      [c addSubview:_ftValue];
+    }
+    if (graph) {
+      _graph = [PSGraph new];
+      _graph.backgroundColor = UIColor.clearColor;
+      [c addSubview:_graph];
+    }
+    _dragHint = OverlayLabel(11, UIFontWeightRegular, UIColor.whiteColor, NSTextAlignmentCenter);
+    _dragHint.text = @"Hold to drag";
+    [c addSubview:_dragHint];
+    add = _panel;
+    UILongPressGestureRecognizer* hold = [[UILongPressGestureRecognizer alloc] initWithTarget:self
+                                                                                        action:@selector(drag:)];
+    hold.minimumPressDuration = 0.5;  // (the system's long-press time, as in Photos; a tap or swipe doesn't move it)
+    [_panel addGestureRecognizer:hold];
+    if (_dragged) {  // the saved origin, clamped on screen by the first update
+      _anchorRight = NO;
+      _want = s.overlayOrigin;
+    }
+  } else if (s.showFpsCounter) {
+    _counter = [UILabel new];
+    _counter.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightSemibold];
+    _counter.textColor = UIColor.whiteColor;
+    _counter.textAlignment = NSTextAlignmentCenter;
+    _counter.layer.cornerRadius = 6;
+    _counter.clipsToBounds = YES;
+    _counter.translatesAutoresizingMaskIntoConstraints = NO;
+    add = _counter;
+  }
+  [self applyBackgroundOpacity];
+  if (add) {
+    if (below.superview == host) [host insertSubview:add belowSubview:below];
+    else [host addSubview:add];
+  }
+  if (_counter) {
+    UILayoutGuide* g = host.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+      [_counter.topAnchor constraintEqualToAnchor:g.topAnchor constant:8],
+      _anchorRight ? [_counter.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-8]
+                   : [_counter.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:8],
+      [_counter.widthAnchor constraintEqualToConstant:64],
+      [_counter.heightAnchor constraintEqualToConstant:22],
+    ]];
+  }
+  [self update];
+  _timer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:self selector:@selector(update) userInfo:nil repeats:YES];
+  return self;
+}
+
+// The drawn and the upscaled size (again when upscaling is changed in game).
+- (void)readSizes {
+  PSSettings* s = PSSettings.shared;
+  _resolution = [PSSettings renderSize:s.drawnScale];
+  _upscaled = s.upscales ? [PSSettings renderSize:s.renderScale] : nil;
+}
+
+// (the background only: the text stays opaque)
+- (void)applyBackgroundOpacity {
+  UIColor* background = PSOverlayBackground(PSSettings.shared.overlayOpacity / 100.0);
+  _panel.backgroundColor = background;
+  _counter.backgroundColor = background;
+}
+
+// Held, the overlay follows the finger; where it is let go is kept.
+- (void)drag:(UILongPressGestureRecognizer*)g {
+  CGPoint p = [g locationInView:_host];
+  CGRect f = _panel.frame;
+  if (g.state == UIGestureRecognizerStateBegan) {
+    _grab = CGPointMake(p.x - f.origin.x, p.y - f.origin.y);
+    _dragged = YES;
+    _anchorRight = NO;  // from now on the dragged origin is the position
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
+    return;
+  }
+  f.origin.x = std::clamp(p.x - _grab.x, 0.0, std::max(0.0, _host.bounds.size.width - f.size.width));
+  f.origin.y = std::clamp(p.y - _grab.y, 0.0, std::max(0.0, _host.bounds.size.height - f.size.height));
+  _panel.frame = f;
+  _want = f.origin;
+  if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled) {
+    PSSettings* s = PSSettings.shared;
+    s.overlayMoved = YES;
+    s.overlayOrigin = f.origin;
+    [s save];
+  }
+}
+
+- (void)frameRendered:(CFTimeInterval)frameSeconds {
+  CFTimeInterval now = CACurrentMediaTime();
+  _stamps.push_back(now);
+  while (!_stamps.empty() && now - _stamps.front() > 1.0) _stamps.pop_front();
+}
+
+- (void)update {
+  CFTimeInterval now = CACurrentMediaTime();
+  while (!_stamps.empty() && now - _stamps.front() > 1.0) _stamps.pop_front();
+  double fps = (double)_stamps.size();
+  double frameMs = _stamps.size() > 1 ? (_stamps.back() - _stamps.front()) * 1000.0 / (double)(_stamps.size() - 1) : 0;
+  if (_counter) _counter.text = [NSString stringWithFormat:@"%.0f FPS", fps];
+  if (!_panel) return;
+
+  if (_fps && fps > 0 && _stamps.size() > 1) {  // only while the game presents frames
+    _minFps = _maxFps > 0 ? std::min(_minFps, fps) : fps;
+    _maxFps = std::max(_maxFps, fps);
+  }
+  // CPU: the process's share of all the cores (100% = every core busy), and
+  // the GPU's busy time per frame, both since the last update.
+  double elapsed = now - _lastSample;
+  double cpu = [_keys containsObject:@"CPU Usage"] ? ProcessCpuSeconds() : -1;
+  NSString* cpuText = @"—";
+  if (_lastSample > 0 && _lastCpu >= 0 && cpu >= _lastCpu && elapsed > 0) {
+    double cores = double(std::max<NSUInteger>(1, NSProcessInfo.processInfo.activeProcessorCount));
+    cpuText = [NSString stringWithFormat:@"%.0f%%", std::min(100.0, 100 * (cpu - _lastCpu) / elapsed / cores)];
+  }
+  NSString* gpuText = @"—";
+  double intervalFps = -1;
+  if (_fps || [_keys containsObject:@"GPU Time"]) {
+    gpu::MetalPresentStats st = gpu::GetMetalStats();
+    if (_lastSample > 0 && elapsed > 0 && st.frames >= _lastGpuFrames)
+      intervalFps = double(st.frames - _lastGpuFrames) / elapsed;
+    if ([_keys containsObject:@"GPU Time"] && _lastSample > 0 && st.frames > _lastGpuFrames && st.gpuBusyUs >= _lastGpuUs)
+      gpuText = [NSString stringWithFormat:@"%.2f ms", (st.gpuBusyUs - _lastGpuUs) / 1000.0 / double(st.frames - _lastGpuFrames)];
+    _lastGpuUs = st.gpuBusyUs;
+    _lastGpuFrames = st.frames;
+  }
+  _lastCpu = cpu;
+  _lastSample = now;
+
+  NSString* frameTimeText = frameMs > 0 ? [NSString stringWithFormat:@"%.2f ms", frameMs] : @"—";
+  for (NSUInteger i = 0; i < _keys.count; i++) {
+    NSString* k = _keys[i];
+    UILabel* v = _values[i];
+    v.textColor = UIColor.whiteColor;
+    if ([k isEqualToString:@"Internal Resolution"]) {
+      v.text = _resolution;
+    } else if ([k isEqualToString:@"MetalFX Upscaling"]) {
+      v.text = !_upscaled ? @"Disabled" : gpu::GetMetalStats().upscalingFailed ? @"Unavailable" : _upscaled;
+    } else if ([k isEqualToString:@"RAM Usage"]) {
+      // Used: the app's footprint (what iOS counts against it); available:
+      // that plus what iOS still lets it take before it's stopped.
+      double used = FootprintMiB() * 1048576.0;
+      double limit = used + double(os_proc_available_memory());
+      v.text = used >= 0 ? [NSString stringWithFormat:@"%@/%@ GB", GiB(used), GiB(limit)] : @"—";
+    } else if ([k isEqualToString:@"Temperature"]) {
+      UIColor* color = nil;
+      v.text = ThermalLabel(&color);
+      v.textColor = color ?: PS_PRIMARY;
+    } else if ([k isEqualToString:@"GPU Time"]) {
+      v.text = gpuText;
+    } else if ([k isEqualToString:@"Frame Time"]) {
+      v.text = frameTimeText;
+    } else if ([k isEqualToString:@"CPU Usage"]) {
+      v.text = cpuText;
+    }
+  }
+  _fps.text = [NSString stringWithFormat:@"%.0f FPS", fps];
+  if (_maxFps > 0) {
+    _rangeValues[0].text = [NSString stringWithFormat:@"%.0f", _minFps];
+    _rangeValues[1].text = [NSString stringWithFormat:@"%.0f", _maxFps];
+  } else {
+    for (UILabel* l in _rangeValues) l.text = @"—";
+  }
+  _rangeValues[2].text = intervalFps >= 0 ? [NSString stringWithFormat:@"%.1f", intervalFps] : @"\u2014";
+  _ftValue.text = frameTimeText;
+  if (_graph) [_graph addSample:frameMs atTime:now];
+
+  // Layout, in design pixels x kOv: 330 wide, 15 padding; rows 16 high; the
+  // FPS block 42 (Min/Max/Avg columns at 108, 138, 168); the graph 56.
+  CGFloat pad = 15 * kOv, w = 330 * kOv, row = 16 * kOv, inner = w - 2 * pad;
+  CGFloat y = pad;
+  for (NSUInteger i = 0; i < _keys.count; i++) {
+    _names[i].frame = CGRectMake(pad, y, inner, row);
+    _values[i].frame = CGRectMake(pad, y, inner, row);
+    y += row;
+  }
+  if (_fps) {
+    _fps.frame = CGRectMake(pad, y, 90 * kOv, 42 * kOv);
+    const CGFloat cols[3] = {108, 138, 168};
+    for (int i = 0; i < 3; i++) {
+      CGFloat cw = (i < 2 ? 30 : 60) * kOv;  // (Avg, the last, may be "119.5")
+      _rangeNames[i].frame = CGRectMake(cols[i] * kOv, y + 1 * kOv, cw, row);
+      _rangeValues[i].frame = CGRectMake(cols[i] * kOv, y + 20 * kOv, cw, row);
+    }
+    y += 42 * kOv;
+  }
+  if (_ftName) {
+    _ftName.frame = CGRectMake(pad, y, inner, row);
+    _ftValue.frame = CGRectMake(pad, y, inner, row);
+    y += row;
+  }
+  if (_graph) {
+    _graph.frame = CGRectMake(pad, y, inner, 56 * kOv);
+    y += 56 * kOv;
+  }
+  y += pad;  // Match the inset below the hint.
+  _dragHint.frame = CGRectMake(pad, y, inner, row);
+  y += row;
+  UIView* host = _host;
+  CGRect f = _panel.frame;
+  f.size = CGSizeMake(w, y + pad);
+  if (!_dragged) {  // keep to the chosen corner until the player moves it
+    UIEdgeInsets safe = host.safeAreaInsets;
+    f.origin.y = safe.top + 8;
+    f.origin.x = _anchorRight ? host.bounds.size.width - safe.right - 8 - f.size.width : safe.left + 8;
+  } else {
+    f.origin = _want;
+    f.origin.x = std::clamp(f.origin.x, 0.0, std::max(0.0, host.bounds.size.width - f.size.width));
+    f.origin.y = std::clamp(f.origin.y, 0.0, std::max(0.0, host.bounds.size.height - f.size.height));
+  }
+  _panel.frame = f;
+}
+
+- (void)stop {
+  [_timer invalidate];
+  _timer = nil;
+  [_panel removeFromSuperview];
+  [_counter removeFromSuperview];
+}
+@end
+
+#pragma mark - Controllers
+
+// Controller snapshot, refreshed on the main thread every display tick and
+// read by the game's XInput calls.
+static std::mutex g_padMu;
+static rt::PadState g_pads[4];
+
+static rt::PadState PadProvider(uint32_t user) {
+  std::lock_guard<std::mutex> l(g_padMu);
+  return g_pads[user & 3];
+}
+
+static int16_t StickAxis(float v) {
+  return (int16_t)std::clamp((int)lroundf(v * 32767.f), -32768, 32767);
+}
+
+// Controls settings, read when the session starts.
+static float g_leftDeadzone = 0, g_rightDeadzone = 0;  // fractions of full tilt (0: none added)
+static float g_rumbleScale = 1;                        // 0: rumble off
+
+// A radial deadzone: tilt inside it reads as centred, and the rest of the
+// range is stretched so full tilt still reads full.
+static void Deadzone(float& x, float& y, float dz) {
+  if (dz <= 0) return;
+  float m = hypotf(x, y);
+  if (m <= dz) {
+    x = y = 0;
+    return;
+  }
+  float k = std::min(1.f, (m - dz) / (1.f - dz)) / m;
+  x *= k;
+  y *= k;
+}
+
+// Returns true while any controller holds Select (Back/Options) and Start (Menu).
+// `store`: what the game reads is updated too (only on the input queue, so an
+// older reading never lands after a newer one).
+static bool PollControllers(bool store = true) {
+  rt::PadState next[4];
+  int n = 0;
+  bool quitCombo = false;
+  for (GCController* c in GCController.controllers) {
+    GCExtendedGamepad* g = c.extendedGamepad;
+    if (!g || n >= 4) continue;
+    rt::PadState& s = next[n++];
+    s.connected = true;
+    uint16_t b = 0;
+    if (g.buttonA.pressed) b |= rt::kPadA;
+    if (g.buttonB.pressed) b |= rt::kPadB;
+    if (g.buttonX.pressed) b |= rt::kPadX;
+    if (g.buttonY.pressed) b |= rt::kPadY;
+    if (g.leftShoulder.pressed) b |= rt::kPadLShoulder;
+    if (g.rightShoulder.pressed) b |= rt::kPadRShoulder;
+    if (g.dpad.up.pressed) b |= rt::kPadUp;
+    if (g.dpad.down.pressed) b |= rt::kPadDown;
+    if (g.dpad.left.pressed) b |= rt::kPadLeft;
+    if (g.dpad.right.pressed) b |= rt::kPadRight;
+    if (g.buttonMenu.pressed) b |= rt::kPadStart;
+    if (g.buttonOptions.pressed) b |= rt::kPadBack;
+    if (g.buttonOptions.pressed && g.buttonMenu.pressed) quitCombo = true;
+    if (g.leftThumbstickButton.pressed) b |= rt::kPadLThumb;
+    if (g.rightThumbstickButton.pressed) b |= rt::kPadRThumb;
+    s.buttons = b;
+    s.leftTrigger = (uint8_t)lroundf(g.leftTrigger.value * 255.f);
+    s.rightTrigger = (uint8_t)lroundf(g.rightTrigger.value * 255.f);
+    float lx = g.leftThumbstick.xAxis.value, ly = g.leftThumbstick.yAxis.value;
+    float rx = g.rightThumbstick.xAxis.value, ry = g.rightThumbstick.yAxis.value;
+    Deadzone(lx, ly, g_leftDeadzone);
+    Deadzone(rx, ry, g_rightDeadzone);
+    s.lx = StickAxis(lx);
+    s.ly = StickAxis(ly);
+    s.rx = StickAxis(rx);
+    s.ry = StickAxis(ry);
+  }
+  if (!store) return quitCombo;
+  std::lock_guard<std::mutex> l(g_padMu);
+  for (int i = 0; i < 4; i++) g_pads[i] = next[i];
+  return quitCombo;
+}
+
+// Controller changes as they happen, on a queue of their own (not the main
+// thread's): the game reads the newest state, not one from the last screen
+// refresh (up to 8 ms old at 120 Hz, 17 at 60, more while UIKit was busy).
+static dispatch_queue_t InputQueue() {
+  static dispatch_queue_t q = dispatch_queue_create(
+      "ps.input", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+  return q;
+}
+static void WatchController(GCController* c) {
+  c.handlerQueue = InputQueue();
+  c.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad*, GCControllerElement*) { PollControllers(); };
+}
+static void UnwatchController(GCController* c) {
+  c.extendedGamepad.valueChangedHandler = nil;
+  c.handlerQueue = dispatch_get_main_queue();
+}
+static void RefreshPads() {  // (connected, disconnected, started)
+  dispatch_async(InputQueue(), ^{ PollControllers(); });
+}
+
+#pragma mark - Game session
+
+// ---- rumble: the game's two motor speeds as controller haptics ----
+// The 360 pad has a heavy low-frequency motor (left) and a light
+// high-frequency one (right). Each plays on its grip, as one continuous haptic
+// whose intensity follows the motor speed; a controller without grip haptics
+// plays the stronger of the two on the whole controller.
+@interface PSRumbleMotor : NSObject
+- (instancetype)initWithController:(GCController*)c locality:(GCHapticsLocality)loc;
+- (void)setLevel:(float)level;  // 0..1
+- (void)stop;
+@end
+
+// One motor: an engine on one part of the controller, started when made, and
+// a player of one endless continuous haptic whose intensity is the motor's
+// speed (the way that worked with this controller in the earlier port).
+@implementation PSRumbleMotor {
+  CHHapticEngine* _engine;
+  id<CHHapticPatternPlayer> _player;
+  BOOL _active;
+  int _errors;
+}
+static void LogRumbleError(const char* what, NSError* err) {
+  PS_LOG("input", "rumble: %s failed: %s", what, err ? err.localizedDescription.UTF8String : "no reason given");
+}
+- (instancetype)initWithController:(GCController*)c locality:(GCHapticsLocality)loc {
+  if (!(self = [super init])) return nil;
+  _engine = [c.haptics createEngineWithLocality:loc];
+  if (!_engine) {
+    PS_LOG("input", "rumble: no haptics engine for %s", loc.UTF8String);
+    return nil;
+  }
+  NSError* err = nil;
+  if (![_engine startAndReturnError:&err]) {
+    LogRumbleError("starting the haptics engine", err);
+    return nil;
+  }
+  __weak PSRumbleMotor* weak = self;
+  _engine.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
+    PSRumbleMotor* m = weak;
+    if (!m) return;
+    PS_LOG("input", "rumble: haptics engine stopped (reason %ld)", (long)reason);
+    m->_player = nil;
+    m->_active = NO;
+  };
+  _engine.resetHandler = ^{
+    PSRumbleMotor* m = weak;
+    if (!m) return;
+    m->_player = nil;
+    m->_active = NO;
+    [m->_engine startAndReturnError:nil];
+  };
+  return self;
+}
+- (void)setLevel:(float)level {
+  if (!_engine || _errors > 8) return;
+  NSError* err = nil;
+  if (level <= 0.f) {
+    if (_player && _active) [_player stopAtTime:0 error:nil];
+    _active = NO;
+    return;
+  }
+  if (!_player) {
+    CHHapticEventParameter* p = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity
+                                                                              value:1.f];
+    CHHapticEvent* ev = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
+                                                      parameters:@[ p ]
+                                                    relativeTime:0
+                                                        duration:GCHapticDurationInfinite];
+    CHHapticPattern* pat = [[CHHapticPattern alloc] initWithEvents:@[ ev ] parameters:@[] error:&err];
+    if (!pat) {
+      _errors++;
+      LogRumbleError("making the haptic pattern", err);
+      return;
+    }
+    _player = [_engine createPlayerWithPattern:pat error:&err];
+    if (!_player) {
+      _errors++;
+      LogRumbleError("making the haptic player", err);
+      [_engine startAndReturnError:nil];  // (a stopped engine: try again next time)
+      return;
+    }
+    _active = NO;
+  }
+  CHHapticDynamicParameter* d = [[CHHapticDynamicParameter alloc]
+      initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl value:level relativeTime:0];
+  if (![_player sendParameters:@[ d ] atTime:0 error:&err]) {
+    _errors++;
+    LogRumbleError("setting the intensity", err);
+  }
+  if (!_active) {
+    if ([_player startAtTime:0 error:&err]) {
+      _active = YES;
+    } else {
+      _errors++;
+      LogRumbleError("starting the player", err);
+    }
+  }
+}
+- (void)stop {
+  if (_player && _active) [_player stopAtTime:0 error:nil];
+  _active = NO;
+  _player = nil;
+  [_engine stopWithCompletionHandler:nil];
+  _engine = nil;
+}
+@end
+
+// Motors per controller, created on first use; touched on the main queue only.
+static NSMapTable<GCController*, NSArray<PSRumbleMotor*>*>* g_rumbleMotors;
+static std::mutex g_rumbleMu;
+static uint32_t g_rumbleWant[4];  // (left << 16) | right, as the game last sent
+static bool g_rumbleQueued = false;
+
+static GCController* PadController(uint32_t user) {  // as PollControllers numbers them
+  uint32_t n = 0;
+  for (GCController* c in GCController.controllers) {
+    if (!c.extendedGamepad) continue;
+    if (n++ == user) return c;
+  }
+  return nil;
+}
+
+static void ApplyRumble() {
+  uint32_t want[4];
+  {
+    std::lock_guard<std::mutex> l(g_rumbleMu);
+    memcpy(want, g_rumbleWant, sizeof want);
+    g_rumbleQueued = false;
+  }
+  if (!g_rumbleMotors) g_rumbleMotors = [NSMapTable weakToStrongObjectsMapTable];
+  for (uint32_t u = 0; u < 4; u++) {
+    GCController* c = PadController(u);
+    if (!c || !c.haptics) continue;
+    NSArray<PSRumbleMotor*>* motors = [g_rumbleMotors objectForKey:c];
+    if (!motors) {
+      NSSet<GCHapticsLocality>* where = c.haptics.supportedLocalities;
+      PSRumbleMotor *l = nil, *r = nil;
+      if ([where containsObject:GCHapticsLocalityLeftHandle] && [where containsObject:GCHapticsLocalityRightHandle]) {
+        l = [[PSRumbleMotor alloc] initWithController:c locality:GCHapticsLocalityLeftHandle];
+        r = [[PSRumbleMotor alloc] initWithController:c locality:GCHapticsLocalityRightHandle];
+      }
+      if (l && r) {
+        motors = @[ l, r ];
+      } else {
+        PSRumbleMotor* all = [[PSRumbleMotor alloc] initWithController:c locality:GCHapticsLocalityDefault];
+        motors = all ? @[ all ] : @[];
+      }
+      [g_rumbleMotors setObject:motors forKey:c];
+      PS_LOG("input", "rumble: %s, %s", c.vendorName.UTF8String ?: "controller",
+             motors.count == 2 ? "left and right grips" : motors.count ? "whole controller" : "no haptics");
+    }
+    // The game asks for motor speeds (0..65535; ProStreet uses about 5-30%),
+    // which a 360 pad turns into motor drive directly. Core Haptics intensity
+    // is perceptual instead: the controller's amplitude grows about with its
+    // square, so a speed passed through as intensity felt far weaker than on
+    // the console. The square root gives the motors the speed the game asked
+    // for: Rumble strength 1 is the game's own rumble, and the setting
+    // multiplies the speed (0 when Rumble is off).
+    float left = std::sqrt(std::min(1.f, float(want[u] >> 16) / 65535.f * g_rumbleScale));
+    float right = std::sqrt(std::min(1.f, float(want[u] & 0xFFFF) / 65535.f * g_rumbleScale));
+    if (motors.count == 2) {
+      [motors[0] setLevel:left];
+      [motors[1] setLevel:right];
+    } else if (motors.count == 1) {
+      [motors[0] setLevel:std::max(left, right)];
+    }
+  }
+}
+
+// Called on the game's thread: keep the latest speeds, apply them on the main queue.
+static void RumbleSink(uint32_t user, uint16_t left, uint16_t right) {
+  std::lock_guard<std::mutex> l(g_rumbleMu);
+  g_rumbleWant[user & 3] = (uint32_t(left) << 16) | right;
+  if (g_rumbleQueued) return;
+  g_rumbleQueued = true;
+  dispatch_async(dispatch_get_main_queue(), ^{ ApplyRumble(); });
+}
+
+static void StopRumble() {  // main queue
+  {
+    std::lock_guard<std::mutex> l(g_rumbleMu);
+    memset(g_rumbleWant, 0, sizeof g_rumbleWant);
+  }
+  for (GCController* c in g_rumbleMotors.keyEnumerator)
+    for (PSRumbleMotor* m in [g_rumbleMotors objectForKey:c]) [m stop];
+  [g_rumbleMotors removeAllObjects];
+}
+
+// Full-screen view whose layer the Metal renderer presents into.
+@interface PSMetalView : UIView
+@end
+@implementation PSMetalView
++ (Class)layerClass {
+  return CAMetalLayer.class;
+}
+// The drawable is as tall as the game's frame (720 rows times the render
+// scale), not the screen's ~1206: the present pass upscaled the frame to the
+// screen's pixels every frame (~1.1 ms of GPU, ~12.6 MB written at native
+// size), and the screen scales the layer once instead. Same bilinear upscale,
+// done once either way; never above the screen's own size. (With MetalFX
+// Upscaling the render scale is the upscaled frame's size.)
+- (void)layoutSubviews {
+  [super layoutSubviews];
+  CAMetalLayer* l = (CAMetalLayer*)self.layer;
+  CGFloat s = self.window.screen.nativeScale ?: UIScreen.mainScreen.nativeScale;
+  l.contentsScale = s;
+  CGFloat w = self.bounds.size.width * s, h = self.bounds.size.height * s;
+  CGFloat frameRows = std::ceil(720.0 * double(PSSettings.shared.renderScale) / 100.0);
+  CGFloat k = (w > 0 && h > 0) ? std::min<CGFloat>(1.0, frameRows / std::min(w, h)) : 1.0;
+  CGSize size = CGSizeMake(std::round(w * k), std::round(h * k));
+  if (!CGSizeEqualToSize(size, l.drawableSize)) {
+    l.drawableSize = size;
+    PS_LOG("game", "drawable %.0fx%.0f (screen %.0fx%.0f)", size.width, size.height, w, h);
+  }
+}
+@end
+
+#pragma mark - In-game menu
+
+// The in-game menu (DESIGN.md: In-game overlay menu): a round gear button at
+// the top middle while the game runs; it opens a panel with the settings that
+// can change while playing. A choice is saved and takes effect from the next
+// frame (`apply` gets which one).
+
+// A message over the game (hold-to-quit, the quit hint, the heat warning, the
+// load screen): the overlay background at `opacity`, rounded, with `content`
+// inside the margins.
+// The in-game menu's Reflections and Shadows: as the launcher's Display tab has them.
+struct SizeChoice {
+  NSInteger value;
+  NSString* name;
+};
+static const SizeChoice kReflectionSizes[] = {
+    {300, @"Ultra"}, {200, @"High"}, {100, @"Normal (Game)"}, {75, @"Low"}, {50, @"Very Low"}};
+static const SizeChoice kShadowSizes[] = {
+    {200, @"Ultra"}, {150, @"High"}, {100, @"Normal (Game)"}, {75, @"Low"}, {50, @"Very Low"}, {0, @"Off"}};
+template <size_t N>
+static NSString* Named(const SizeChoice (&all)[N], NSInteger value) {
+  for (const SizeChoice& c : all)
+    if (c.value == value) return c.name;
+  return @"Normal (Game)";
+}
+
+// A controller that can play is connected.
+static BOOL PadConnected() {
+  for (GCController* c in GCController.controllers)
+    if (c.extendedGamepad) return YES;
+  return NO;
+}
+
+static UIView* PSMessageBox(UIView* content, UIEdgeInsets m, CGFloat opacity) {
+  UIView* box = [UIView new];
+  box.backgroundColor = PSOverlayBackground(opacity);
+  box.layer.cornerRadius = 14;
+  box.clipsToBounds = YES;
+  box.translatesAutoresizingMaskIntoConstraints = NO;
+  content.translatesAutoresizingMaskIntoConstraints = NO;
+  [box addSubview:content];
+  [NSLayoutConstraint activateConstraints:@[
+    [content.topAnchor constraintEqualToAnchor:box.topAnchor constant:m.top],
+    [content.bottomAnchor constraintEqualToAnchor:box.bottomAnchor constant:-m.bottom],
+    [content.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:m.left],
+    [content.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-m.right],
+  ]];
+  return box;
+}
+
+// Menu rows are UIControls: let a vertical drag starting on a row scroll
+// instead of activating it. Leave tracking of the opacity slider to UIKit.
+@interface PSMenuScrollView : UIScrollView
+@end
+
+@implementation PSMenuScrollView
+- (BOOL)touchesShouldCancelInContentView:(UIView*)view {
+  for (UIView* child = view; child && child != self; child = child.superview)
+    if ([child isKindOfClass:UISlider.class]) return NO;
+  return YES;
+}
+@end
+
+@interface PSGameMenu : NSObject
+- (instancetype)initInView:(UIView*)host apply:(void (^)(NSString* what))apply;
+- (void)refreshIfOpen;
+@property(nonatomic) BOOL available;  // the game runs: the gear shows
+@property(nonatomic, readonly) UIView* gear;  // (the messages sit under it)
+@property(nonatomic) BOOL dimmed;  // the gear at kGearDimmed while the menu is closed (after the quit hint)
+@end
+
+static const CGFloat kGearSize = 40;  // (44, the usual touch target, less 10%)
+
+// The Performance Overlay page's choices. The FPS counter is the Display
+// tab's setting, which shows only while the overlay itself is off.
+static NSArray<NSString*>* PSOverlayChoices(void) {
+  return @[ @"Off", @"FPS Counter", @"Minimal", @"Detailed", @"Custom" ];
+}
+static NSUInteger PSOverlayChoice(PSSettings* s) {
+  NSUInteger i = [@[ @"minimal", @"detailed", @"custom" ] indexOfObject:s.performanceOverlay];
+  return i != NSNotFound ? i + 2 : s.showFpsCounter ? 1 : 0;
+}
+
+@implementation PSGameMenu {
+  __weak UIView* _host;
+  void (^_apply)(NSString*);
+  UIView* _gearBox;
+  UIView* _dismiss;              // catches taps outside the panel while it is open
+  UIView* _panel;
+  UIScrollView* _scroll;         // the options (scrolls when the panel is at its height limit)
+  UIStackView* _rows;
+  UIColor* _titleColor;          // row: title colour (nil: white)
+  NSString* _page;               // nil: the main list; "aa", "aniso", "fps", "buffer", "upscaling", "overlay", "cheats"
+}
+
+- (instancetype)initInView:(UIView*)host apply:(void (^)(NSString*))apply {
+  if (!(self = [super init])) return nil;
+  _host = host;
+  _apply = apply;
+  UIImage* gear = PSSvgImage(@"gear", 20) ?: [UIImage systemImageNamed:@"gearshape.fill"];
+  UIButton* b = [UIButton buttonWithType:UIButtonTypeSystem];
+  [b setImage:gear forState:UIControlStateNormal];
+  b.tintColor = UIColor.whiteColor;
+  b.backgroundColor = PSOverlayBackground(1);
+  b.layer.cornerRadius = kGearSize / 2;
+  b.clipsToBounds = YES;
+  _gearBox = b;
+  __weak PSGameMenu* weak = self;
+  [b addAction:[UIAction actionWithHandler:^(UIAction*) { [weak toggle]; }] forControlEvents:UIControlEventTouchUpInside];
+  _gearBox.translatesAutoresizingMaskIntoConstraints = NO;
+  _gearBox.hidden = YES;
+  [host addSubview:_gearBox];
+  [NSLayoutConstraint activateConstraints:@[
+    [_gearBox.centerXAnchor constraintEqualToAnchor:host.centerXAnchor],
+    [_gearBox.topAnchor constraintEqualToAnchor:host.topAnchor constant:10],
+    [_gearBox.widthAnchor constraintEqualToConstant:kGearSize],
+    [_gearBox.heightAnchor constraintEqualToConstant:kGearSize],
+  ]];
+  return self;
+}
+
+- (UIView*)gear {
+  return _gearBox;
+}
+
+- (void)setAvailable:(BOOL)available {
+  _available = available;
+  _gearBox.hidden = !available;
+  if (!available) [self close];
+}
+
+- (void)setDimmed:(BOOL)dimmed {
+  _dimmed = dimmed;
+  [self updateGear];
+}
+
+- (void)updateGear {
+  CGFloat a = _dimmed && !_panel ? kGearDimmed : 1;
+  UIView* gear = _gearBox;
+  [UIView animateWithDuration:0.3 animations:^{ gear.alpha = a; }];
+}
+
+- (void)toggle {
+  if (_panel) [self close];
+  else [self open];
+}
+
+- (void)open {
+  UIView* host = _host;
+  if (!host || _panel) return;
+  _page = nil;
+  _dismiss = [[UIView alloc] initWithFrame:host.bounds];
+  _dismiss.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  __weak PSGameMenu* weak = self;
+  UITapGestureRecognizer* tap = [[UITapGestureRecognizer alloc] init];
+  [tap addTarget:self action:@selector(close)];
+  [_dismiss addGestureRecognizer:tap];
+  [host insertSubview:_dismiss belowSubview:_gearBox];
+  _panel = [UIView new];
+  _panel.backgroundColor = PSOverlayBackground(1);
+  _panel.layer.cornerRadius = 20;
+  _panel.clipsToBounds = YES;
+  _panel.translatesAutoresizingMaskIntoConstraints = NO;
+  // Fixed viewport on every page; only the content stack grows with the rows.
+  _scroll = [PSMenuScrollView new];
+  _scroll.translatesAutoresizingMaskIntoConstraints = NO;
+  _scroll.delaysContentTouches = NO;
+  _scroll.directionalLockEnabled = YES;
+  _scroll.showsHorizontalScrollIndicator = NO;
+  _scroll.indicatorStyle = UIScrollViewIndicatorStyleWhite;
+  _rows = [UIStackView new];
+  _rows.axis = UILayoutConstraintAxisVertical;
+  _rows.translatesAutoresizingMaskIntoConstraints = NO;
+  [_scroll addSubview:_rows];
+  [_panel addSubview:_scroll];
+  [host addSubview:_panel];
+  UIView* c = _panel;
+  NSLayoutConstraint* narrow = [_panel.widthAnchor constraintEqualToConstant:0];  // (as narrow as it can be)
+  narrow.priority = UILayoutPriorityDefaultLow - 50;
+  [NSLayoutConstraint activateConstraints:@[
+    [_panel.centerXAnchor constraintEqualToAnchor:host.centerXAnchor],
+    [_panel.topAnchor constraintEqualToAnchor:_gearBox.bottomAnchor constant:8],
+    // As wide as its rows need, within these: a long title makes it wider, up to the screen's edges.
+    [_panel.widthAnchor constraintGreaterThanOrEqualToConstant:320],
+    [_panel.widthAnchor constraintLessThanOrEqualToAnchor:host.widthAnchor constant:-24],
+    narrow,
+    [_panel.heightAnchor constraintEqualToAnchor:host.heightAnchor multiplier:0.5],
+    [_scroll.topAnchor constraintEqualToAnchor:c.topAnchor constant:8],
+    [_scroll.leadingAnchor constraintEqualToAnchor:c.leadingAnchor],
+    [_scroll.trailingAnchor constraintEqualToAnchor:c.trailingAnchor],
+    [_rows.topAnchor constraintEqualToAnchor:_scroll.contentLayoutGuide.topAnchor],
+    [_rows.bottomAnchor constraintEqualToAnchor:_scroll.contentLayoutGuide.bottomAnchor],
+    [_rows.leadingAnchor constraintEqualToAnchor:_scroll.contentLayoutGuide.leadingAnchor],
+    [_rows.trailingAnchor constraintEqualToAnchor:_scroll.contentLayoutGuide.trailingAnchor],
+    [_rows.widthAnchor constraintEqualToAnchor:_scroll.frameLayoutGuide.widthAnchor],
+    [_scroll.bottomAnchor constraintEqualToAnchor:c.bottomAnchor constant:-8],
+  ]];
+  [self build];
+  [self updateGear];
+  _panel.alpha = 0;
+  _panel.transform = CGAffineTransformMakeScale(0.92, 0.92);
+  [UIView animateWithDuration:0.18 animations:^{
+    PSGameMenu* me = weak;
+    if (!me) return;
+    me->_panel.alpha = 1;
+    me->_panel.transform = CGAffineTransformIdentity;
+  }];
+}
+
+- (void)close {
+  [_dismiss removeFromSuperview];
+  _dismiss = nil;
+  UIView* panel = _panel;
+  if (panel) {
+    _panel = nil;
+    [self updateGear];
+  }
+  _rows = nil;
+  _scroll = nil;
+  [UIView animateWithDuration:0.15
+      animations:^{ panel.alpha = 0; }
+      completion:^(BOOL) { [panel removeFromSuperview]; }];
+}
+
+// One row: a check slot (for options), the title, a detail and/or a chevron.
+- (void)row:(NSString*)title
+     detail:(NSString*)detail
+    checked:(BOOL)checked
+  checkSlot:(BOOL)slot
+    chevron:(NSString*)chevron
+    enabled:(BOOL)enabled
+       bold:(BOOL)bold
+     action:(void (^)(void))action {
+  UIControl* r = [UIControl new];
+  r.enabled = enabled;
+  r.alpha = enabled ? 1 : 0.4;
+  UIStackView* h = [UIStackView new];
+  h.axis = UILayoutConstraintAxisHorizontal;
+  h.alignment = UIStackViewAlignmentCenter;
+  h.spacing = 8;
+  h.userInteractionEnabled = NO;
+  h.translatesAutoresizingMaskIntoConstraints = NO;
+  if (slot || [chevron isEqualToString:@"chevron.left"]) {
+    UIImageView* mark = [[UIImageView alloc]
+        initWithImage:[UIImage systemImageNamed:slot ? @"checkmark" : chevron
+                              withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:13
+                                                                                                   weight:UIImageSymbolWeightSemibold]]];
+    mark.tintColor = UIColor.whiteColor;
+    mark.contentMode = UIViewContentModeCenter;
+    mark.hidden = slot && !checked;
+    UIView* box = [UIView new];
+    [box addSubview:mark];
+    mark.translatesAutoresizingMaskIntoConstraints = NO;
+    [NSLayoutConstraint activateConstraints:@[
+      [box.widthAnchor constraintEqualToConstant:18],
+      [mark.leadingAnchor constraintEqualToAnchor:box.leadingAnchor],  // (at the section header's left edge)
+      [mark.centerYAnchor constraintEqualToAnchor:box.centerYAnchor], [box.heightAnchor constraintEqualToConstant:20],
+    ]];
+    [h addArrangedSubview:box];
+  }
+  UILabel* t = PSBody(title);
+  t.font = [UIFont systemFontOfSize:14 weight:bold ? UIFontWeightSemibold : UIFontWeightRegular];
+  t.textColor = _titleColor ?: UIColor.whiteColor;
+  [t setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+  [h addArrangedSubview:t];
+  if (detail) {
+    UILabel* d = PSBody(detail);
+    d.font = [UIFont systemFontOfSize:13];
+    d.textColor = [UIColor colorWithWhite:1 alpha:0.75];
+    [d setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [h addArrangedSubview:d];
+  }
+  if ([chevron isEqualToString:@"chevron.right"]) {
+    UIImageView* c = [[UIImageView alloc]
+        initWithImage:[UIImage systemImageNamed:chevron
+                              withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:11
+                                                                                                   weight:UIImageSymbolWeightSemibold]]];
+    c.tintColor = [UIColor colorWithWhite:1 alpha:0.75];
+    [c setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [h addArrangedSubview:c];
+  }
+  [r addSubview:h];
+  [NSLayoutConstraint activateConstraints:@[
+    [r.heightAnchor constraintGreaterThanOrEqualToConstant:38],
+    [h.leadingAnchor constraintEqualToAnchor:r.leadingAnchor constant:14],
+    [h.trailingAnchor constraintEqualToAnchor:r.trailingAnchor constant:-14],
+    [h.topAnchor constraintEqualToAnchor:r.topAnchor constant:9],
+    [h.bottomAnchor constraintEqualToAnchor:r.bottomAnchor constant:-9],
+  ]];
+  if (action)
+    [r addAction:[UIAction actionWithHandler:^(UIAction*) { action(); }] forControlEvents:UIControlEventTouchUpInside];
+  [_rows addArrangedSubview:r];
+}
+
+// A thin line between the sections and Quit Game.
+- (void)divider {
+  UIView* line = [UIView new];
+  line.backgroundColor = [UIColor colorWithWhite:1 alpha:0.15];
+  line.translatesAutoresizingMaskIntoConstraints = NO;
+  UIView* v = [UIView new];
+  [v addSubview:line];
+  [NSLayoutConstraint activateConstraints:@[
+    [line.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:14],
+    [line.trailingAnchor constraintEqualToAnchor:v.trailingAnchor constant:-14],
+    [line.topAnchor constraintEqualToAnchor:v.topAnchor constant:4],
+    [line.bottomAnchor constraintEqualToAnchor:v.bottomAnchor constant:-4],
+    [line.heightAnchor constraintEqualToConstant:1.0 / UIScreen.mainScreen.scale],
+  ]];
+  [_rows addArrangedSubview:v];
+}
+
+// A section's title over its options.
+- (void)header:(NSString*)title {
+  UILabel* t = PSBody(title);
+  t.numberOfLines = 1;
+  t.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+  t.textColor = [UIColor colorWithWhite:1 alpha:0.6];
+  t.translatesAutoresizingMaskIntoConstraints = NO;
+  UIView* v = [UIView new];
+  [v addSubview:t];
+  [NSLayoutConstraint activateConstraints:@[
+    [t.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:14],
+    [t.trailingAnchor constraintEqualToAnchor:v.trailingAnchor constant:-14],
+    [t.topAnchor constraintEqualToAnchor:v.topAnchor constant:4],
+    [t.bottomAnchor constraintEqualToAnchor:v.bottomAnchor constant:-2],
+  ]];
+  [_rows addArrangedSubview:v];
+}
+
+// The page again a little later, for what the game does at its next frames.
+- (void)buildSoon {
+  NSString* page = _page;
+  __weak PSGameMenu* weak = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    PSGameMenu* menu = weak;
+    if (menu && [menu->_page isEqualToString:page]) [menu build];
+  });
+}
+
+// A small grey line under some options, lined up with their titles.
+- (void)note:(NSString*)text {
+  UILabel* t = PSBody(text);
+  t.font = [UIFont systemFontOfSize:12];
+  t.textColor = [UIColor colorWithWhite:1 alpha:0.6];
+  t.translatesAutoresizingMaskIntoConstraints = NO;
+  UIView* v = [UIView new];
+  [v addSubview:t];
+  [NSLayoutConstraint activateConstraints:@[
+    [t.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:14 + 18 + 8],  // (past the check slot)
+    [t.trailingAnchor constraintEqualToAnchor:v.trailingAnchor constant:-14],
+    [t.topAnchor constraintEqualToAnchor:v.topAnchor constant:0],
+    [t.bottomAnchor constraintEqualToAnchor:v.bottomAnchor constant:-6],
+  ]];
+  [_rows addArrangedSubview:v];
+}
+
+- (void)refreshIfOpen {
+  if (_panel) [self build];
+}
+
+- (void)go:(NSString*)page {
+  _page = page;
+  [self build];
+  [_panel.superview layoutIfNeeded];  // (its width is the new page's at once)
+  [_scroll setContentOffset:CGPointZero animated:NO];
+}
+
+- (void)build {
+  for (UIView* v in _rows.arrangedSubviews) [v removeFromSuperview];
+  PSSettings* st = PSSettings.shared;
+  __weak PSGameMenu* weak = self;
+  void (^apply)(NSString*) = _apply;
+  auto back = ^(NSString* title, NSString* to) {  // (`to`: the page it is in; nil: the main one)
+    [self row:title detail:nil checked:NO checkSlot:NO chevron:@"chevron.left" enabled:YES bold:YES
+        action:^{ [weak go:to]; }];
+  };
+  // The main page: the sections, each after a divider and without a header, then Quit Game,
+  // always the last item (new sections go above it).
+  if (!_page) {
+    // (Every row keeps the check slot, ticked or not, so the titles line up.)
+    [self row:@"Graphics" detail:nil checked:NO checkSlot:YES chevron:@"chevron.right" enabled:YES bold:NO
+        action:^{ [weak go:@"graphics"]; }];
+    [self divider];
+    [self row:@"Upscaling" detail:st.upscales ? [PSSettings upscalingTargetName:st.upscalingTarget] : @"Off"
+        checked:NO checkSlot:YES chevron:@"chevron.right" enabled:PSSettings.upscalingSupported bold:NO
+        action:^{ [weak go:@"upscaling"]; }];
+    [self divider];
+    [self row:@"Overlay" detail:PSOverlayChoices()[PSOverlayChoice(st)] checked:NO checkSlot:YES
+        chevron:@"chevron.right" enabled:YES bold:NO action:^{ [weak go:@"overlay"]; }];
+    [self divider];
+    [self row:@"Cheats" detail:nil checked:NO checkSlot:YES chevron:@"chevron.right" enabled:YES bold:NO
+        action:^{ [weak go:@"cheats"]; }];
+    // -- (new sections here, each after a divider)
+    // Quit Game: last, without a header.
+    [self divider];
+    _titleColor = UIColor.systemRedColor;
+    [self row:@"Quit Game" detail:nil checked:NO checkSlot:YES chevron:nil enabled:YES bold:YES action:^{
+      [weak close];
+      apply(@"quit");  // (asks first; Cancel opens the menu again)
+    }];
+    _titleColor = nil;
+  } else if ([_page isEqualToString:@"graphics"]) {
+    back(@"Graphics", nil);
+    NSString* cap = NSProcessInfo.processInfo.thermalState >= NSProcessInfoThermalStateSerious && st.frameRate > 30
+                        ? @"30 (thermal)" : [NSString stringWithFormat:@"%ld", (long)st.frameRate];
+    [self row:@"Frame Rate" detail:cap checked:NO checkSlot:YES
+        chevron:@"chevron.right" enabled:YES bold:NO action:^{ [weak go:@"fps"]; }];
+    [self row:@"Anti-Aliasing" detail:[PSSettings antiAliasingName:st.usedAntiAliasing] checked:NO checkSlot:YES
+        chevron:@"chevron.right" enabled:YES bold:NO action:^{ [weak go:@"aa"]; }];
+    [self row:@"Anisotropic Filtering" detail:[PSSettings anisotropicFilteringName:st.anisotropicFiltering] checked:NO
+        checkSlot:YES chevron:@"chevron.right" enabled:YES bold:NO action:^{ [weak go:@"aniso"]; }];
+    [self row:@"Reflections" detail:Named(kReflectionSizes, st.reflectionScale) checked:NO checkSlot:YES
+        chevron:@"chevron.right" enabled:YES bold:NO action:^{ [weak go:@"reflections"]; }];
+    [self row:@"Shadows" detail:Named(kShadowSizes, st.shadowQuality) checked:NO checkSlot:YES
+        chevron:@"chevron.right" enabled:YES bold:NO action:^{ [weak go:@"shadows"]; }];
+    [self row:@"Motion Blur" detail:nil checked:st.motionBlur checkSlot:YES chevron:nil enabled:YES bold:NO action:^{
+      st.motionBlur = !st.motionBlur;
+      [st save];
+      apply(@"motionBlur");
+      [weak build];
+    }];
+  } else if ([_page isEqualToString:@"reflections"]) {
+    back(@"Reflections", @"graphics");
+    for (const auto& q : kReflectionSizes)
+      [self row:q.name detail:nil checked:st.reflectionScale == q.value checkSlot:YES chevron:nil enabled:YES bold:NO
+          action:^{
+            st.reflectionScale = q.value;
+            [st save];
+            apply(@"reflections");
+            [weak build];
+            [weak buildSoon];  // (made at the game's next frame)
+          }];
+    if (rt::ReflectionQualityWaiting()) [self note:@"Not enough memory for it now: it applies the next time the game starts"];
+    [self divider];
+    [self header:@"Update rate"];
+    for (NSNumber* n in @[ @60, @40, @30, @25, @20, @15 ])
+      [self row:[NSString stringWithFormat:@"%@/s", n] detail:nil checked:st.reflectionUpdateRate == n.integerValue
+          checkSlot:YES chevron:nil enabled:YES bold:NO action:^{
+            st.reflectionUpdateRate = n.integerValue;
+            [st save];
+            apply(@"reflectionRate");
+            [weak build];
+          }];
+  } else if ([_page isEqualToString:@"shadows"]) {
+    back(@"Shadows", @"graphics");
+    for (const auto& q : kShadowSizes)
+      [self row:q.name detail:nil checked:st.shadowQuality == q.value checkSlot:YES chevron:nil enabled:YES bold:NO
+          action:^{
+            st.shadowQuality = q.value;
+            [st save];
+            apply(@"shadows");
+            [weak build];
+            [weak buildSoon];
+          }];
+    if (rt::ShadowQualityWaiting()) [self note:@"Not enough memory for it now: it applies the next time the game starts"];
+  } else if ([_page isEqualToString:@"overlay"]) {
+    back(@"Overlay", nil);
+    UIStackView* opacity = PSOverlayOpacityControl(^{ apply(@"opacity"); });
+    opacity.layoutMarginsRelativeArrangement = YES;
+    opacity.layoutMargins = UIEdgeInsetsMake(4, 14, 4, 14);
+    [_rows addArrangedSubview:opacity];
+    [self divider];
+    NSArray<NSString*>* modes = @[ @"off", @"off", @"minimal", @"detailed", @"custom" ];
+    for (NSUInteger i = 0; i < modes.count; i++) {
+      [self row:PSOverlayChoices()[i] detail:nil checked:PSOverlayChoice(st) == i
+          checkSlot:YES chevron:nil enabled:YES bold:NO action:^{
+            st.performanceOverlay = modes[i];
+            if (i < 2) st.showFpsCounter = i == 1;  // (the others leave the Display tab's counter setting alone)
+            [st save];
+            apply(@"overlay");
+            [weak build];
+          }];
+    }
+  } else if ([_page isEqualToString:@"cheats"]) {  // (as the launcher's Cheats tab, but for Set Cash)
+    back(@"Cheats", nil);
+    for (NSArray<NSString*>* c in @[
+           @[ @"infiniteCash", @"Infinite Cash" ], @[ @"infiniteNitrous", @"Infinite Nitrous" ],
+           @[ @"nitrousRefill", @"Nitrous Instant Refill" ], @[ @"noDamage", @"No Damage" ],
+           @[ @"neverBlowEngine", @"Never Blow Engine" ], @[ @"infiniteMarkers", @"Infinite Repair Markers" ],
+           @[ @"maxGrip", @"Always Max Grip (Drag Races)" ], @[ @"unlockCars", @"Unlock All Cars" ],
+           @[ @"unlockEverything", @"Unlock Everything" ], @[ @"codeRewards", @"Unlock Secret Code Rewards" ],
+         ])
+      [self row:c[1] detail:nil checked:[st cheat:c[0]] checkSlot:YES chevron:nil enabled:YES bold:NO action:^{
+        [st setCheat:c[0] on:![st cheat:c[0]]];
+        [st save];
+        apply(@"cheats");
+        [weak build];
+      }];
+  } else if ([_page isEqualToString:@"aa"]) {
+    back(@"Anti-Aliasing", @"graphics");
+    for (NSString* v in PSSettings.antiAliasingModes)
+      [self row:[PSSettings antiAliasingName:v] detail:nil checked:[st.usedAntiAliasing isEqualToString:v] checkSlot:YES
+          chevron:nil enabled:[st canUseAntiAliasing:v] bold:NO action:^{
+            st.antiAliasing = v;
+            [st save];
+            apply(@"aa");
+            [weak build];
+          }];
+  } else if ([_page isEqualToString:@"upscaling"]) {
+    back(@"Upscaling", nil);
+    [self row:@"Enable" detail:nil checked:st.upscales checkSlot:YES chevron:nil enabled:YES bold:NO action:^{
+      st.upscaling = !st.upscaling;
+      [st save];
+      apply(@"upscaling");
+      [weak build];
+    }];
+    [self divider];
+    for (NSString* v in PSSettings.upscalingTargets)
+      [self row:[PSSettings upscalingTargetName:v] detail:nil checked:[st.upscalingTarget isEqualToString:v] checkSlot:YES
+          chevron:nil enabled:st.upscales bold:NO action:^{
+            st.upscalingTarget = v;
+            [st save];
+            apply(@"upscaling");
+            [weak build];
+          }];
+  } else if ([_page isEqualToString:@"aniso"]) {
+    back(@"Anisotropic Filtering", @"graphics");
+    for (NSString* v in PSSettings.anisotropicFilterings)
+      [self row:[PSSettings anisotropicFilteringName:v] detail:nil checked:[st.anisotropicFiltering isEqualToString:v]
+          checkSlot:YES chevron:nil enabled:YES bold:NO action:^{
+            st.anisotropicFiltering = v;
+            [st save];
+            apply(@"aniso");
+            [weak build];
+          }];
+  } else if ([_page isEqualToString:@"fps"]) {
+    back(@"Frame Rate", @"graphics");
+    BOOL hz120 = PSSettings.screenIs120Hz;
+    for (NSNumber* n in @[ @30, @40, @60, @120 ])
+      [self row:n.stringValue detail:nil checked:st.frameRate == n.integerValue checkSlot:YES chevron:nil
+          enabled:hz120 || (n.intValue != 40 && n.intValue != 120) bold:NO action:^{
+            st.frameRate = n.integerValue;
+            [st save];
+            apply(@"fps");
+            [weak build];
+          }];
+    [self divider];
+    [self row:@"Match Refresh Rate" detail:nil checked:st.matchRefresh && hz120 checkSlot:YES chevron:nil
+        enabled:hz120 bold:NO action:^{
+          st.matchRefresh = !st.matchRefresh;
+          [st save];
+          apply(@"refresh");
+          [weak build];
+        }];
+    [self row:@"Frame Buffer" detail:st.frameBuffer ? (st.tripleBuffer ? @"Triple" : @"On") : @"Off" checked:NO
+        checkSlot:YES chevron:@"chevron.right" enabled:YES bold:NO action:^{ [weak go:@"buffer"]; }];
+    [self row:@"Hold Frames" detail:nil checked:st.holdLateFrames checkSlot:YES chevron:nil enabled:YES bold:NO
+        action:^{
+          st.holdLateFrames = !st.holdLateFrames;
+          [st save];
+          apply(@"pacing");
+          [weak build];
+        }];
+  } else if ([_page isEqualToString:@"buffer"]) {
+    back(@"Frame Buffer", @"fps");
+    [self row:@"Enable" detail:nil checked:st.frameBuffer checkSlot:YES chevron:nil enabled:YES bold:NO action:^{
+      st.frameBuffer = !st.frameBuffer;
+      [st save];
+      apply(@"pacing");
+      [weak build];
+    }];
+    [self row:@"Triple Buffer" detail:nil checked:st.frameBuffer && st.tripleBuffer checkSlot:YES chevron:nil
+        enabled:st.frameBuffer bold:NO action:^{
+          st.tripleBuffer = !st.tripleBuffer;
+          [st save];
+          apply(@"pacing");
+          [weak build];
+        }];
+  }
+}
+@end
+
+#pragma mark - The game's keyboard
+
+// The game's on-screen keyboard (DESIGN.md: Touch on the game's own screens): a text field of our
+// own over it, with the system keyboard. It opens by itself without a controller, and with one on
+// a tap on the game's keyboard. Done puts the text in the game's box and presses START, Cancel
+// presses B: the game then checks it and goes on as with its own keys (rt::KeyboardDone).
+@interface PSKeyboardOverlay : NSObject <UITextFieldDelegate>
+- (instancetype)initWithHost:(UIView*)host;
+- (void)tickWithPad:(BOOL)pad;  // each display refresh
+- (void)close;
+@end
+
+@implementation PSKeyboardOverlay {
+  __weak UIView* _host;
+  UIView* _cover;  // over everything: taps beside the box don't reach the game
+  UITextField* _field;
+  UILabel* _count;
+  UIButton* _done;
+  rt::GameKeyboard _game;      // what the game's keyboard has and takes
+  uint32_t _opened, _asked;    // the counts last seen
+}
+
+- (instancetype)initWithHost:(UIView*)host {
+  if ((self = [super init])) _host = host;
+  return self;
+}
+
+- (void)tickWithPad:(BOOL)pad {
+  const rt::GameKeyboard k = rt::KeyboardState();
+  const bool opened = k.opened != _opened, asked = k.asked != _asked;
+  _opened = k.opened;
+  _asked = k.asked;
+  if (!k.open) {  // (the game closed it: its own keys, a controller)
+    [self close];
+    return;
+  }
+  if (!_cover && ((opened && !pad) || asked)) [self show:k];
+}
+
+- (void)show:(const rt::GameKeyboard&)k {
+  UIView* host = _host;
+  if (!host) return;
+  _game = k;
+  _cover = [[UIView alloc] initWithFrame:host.bounds];
+  _cover.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  _cover.backgroundColor = [UIColor colorWithWhite:0 alpha:0.35];
+
+  _field = [UITextField new];
+  _field.delegate = self;
+  _field.text = [self allowed:[NSString stringWithUTF8String:k.text.c_str()] ?: @""];
+  _field.textColor = UIColor.whiteColor;
+  _field.tintColor = PS_PRIMARY;
+  _field.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+  _field.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
+  _field.layer.cornerRadius = 10;
+  _field.layer.cornerCurve = kCACornerCurveContinuous;
+  _field.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 12, 10)];
+  _field.leftViewMode = UITextFieldViewModeAlways;
+  _count = [UILabel new];
+  _count.textColor = [UIColor colorWithWhite:1 alpha:0.6];
+  _count.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightRegular];
+  _count.textAlignment = NSTextAlignmentRight;
+  _count.frame = CGRectMake(0, 0, 56, 20);
+  _field.rightView = _count;
+  _field.rightViewMode = UITextFieldViewModeAlways;
+  _field.attributedPlaceholder = [[NSAttributedString alloc]
+      initWithString:@"Type here"
+          attributes:@{NSForegroundColorAttributeName : [UIColor colorWithWhite:1 alpha:0.35]}];
+  // Only what the game takes: no corrections, suggestions or smart punctuation.
+  _field.keyboardType = UIKeyboardTypeASCIICapable;
+  _field.keyboardAppearance = UIKeyboardAppearanceDark;
+  _field.autocapitalizationType = k.capitals ? UITextAutocapitalizationTypeAllCharacters : UITextAutocapitalizationTypeNone;
+  _field.autocorrectionType = UITextAutocorrectionTypeNo;
+  _field.spellCheckingType = UITextSpellCheckingTypeNo;
+  _field.smartQuotesType = UITextSmartQuotesTypeNo;
+  _field.smartDashesType = UITextSmartDashesTypeNo;
+  _field.smartInsertDeleteType = UITextSmartInsertDeleteTypeNo;
+  if (@available(iOS 17.0, *)) _field.inlinePredictionType = UITextInlinePredictionTypeNo;
+  _field.returnKeyType = UIReturnKeyDone;
+  _field.enablesReturnKeyAutomatically = YES;
+  [_field.heightAnchor constraintEqualToConstant:44].active = YES;
+
+  __weak PSKeyboardOverlay* weak = self;
+  auto button = ^UIButton*(NSString* title, UIColor* back, UIColor* text, SEL action) {
+    UIButton* b = [UIButton buttonWithType:UIButtonTypeSystem];
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:text forState:UIControlStateNormal];
+    [b setTitleColor:[text colorWithAlphaComponent:0.4] forState:UIControlStateDisabled];
+    b.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    b.backgroundColor = back;
+    b.layer.cornerRadius = 10;
+    b.layer.cornerCurve = kCACornerCurveContinuous;
+    [b.heightAnchor constraintEqualToConstant:40].active = YES;
+    [b addTarget:weak action:action forControlEvents:UIControlEventTouchUpInside];
+    return b;
+  };
+  UIButton* cancel = button(@"Cancel", [UIColor colorWithWhite:1 alpha:0.15], UIColor.whiteColor, @selector(cancelTapped));
+  _done = button(@"Done", PS_PRIMARY, PS_BG2, @selector(doneTapped));
+  UIStackView* buttons = [[UIStackView alloc] initWithArrangedSubviews:@[ cancel, _done ]];
+  buttons.distribution = UIStackViewDistributionFillEqually;
+  buttons.spacing = 10;
+  UIStackView* content = [[UIStackView alloc] initWithArrangedSubviews:@[ _field, buttons ]];
+  content.axis = UILayoutConstraintAxisVertical;
+  content.spacing = 12;
+  UIView* box = PSMessageBox(content, UIEdgeInsetsMake(14, 14, 14, 14), 1);
+  [_cover addSubview:box];
+  // At the top: the system keyboard takes the bottom of the screen.
+  NSLayoutConstraint* wide = [box.widthAnchor constraintEqualToConstant:360];
+  wide.priority = UILayoutPriorityDefaultHigh;
+  [NSLayoutConstraint activateConstraints:@[
+    [box.centerXAnchor constraintEqualToAnchor:_cover.centerXAnchor],
+    [box.topAnchor constraintEqualToAnchor:_cover.safeAreaLayoutGuide.topAnchor constant:12],
+    [box.widthAnchor constraintLessThanOrEqualToAnchor:_cover.widthAnchor constant:-32],
+    wide,
+  ]];
+  [host addSubview:_cover];
+  [self changed];
+  _cover.alpha = 0;
+  [UIView animateWithDuration:0.15 animations:^{ self->_cover.alpha = 1; }];
+  [_field becomeFirstResponder];
+  PS_LOG("game", "keyboard over the game opened");
+}
+
+- (void)close {
+  if (!_cover) return;
+  [_field resignFirstResponder];
+  UIView* cover = _cover;
+  _cover = nil;
+  _field = nil;
+  [UIView animateWithDuration:0.15 animations:^{ cover.alpha = 0; } completion:^(BOOL) { [cover removeFromSuperview]; }];
+}
+
+// `s` as the game takes it: capitals if it makes them, only what it takes, no longer than it allows.
+- (NSString*)allowed:(NSString*)s {
+  NSMutableString* out = [NSMutableString string];
+  for (NSUInteger i = 0; i < s.length; i++) {
+    unichar c = [s characterAtIndex:i];
+    if (_game.capitals && c >= 'a' && c <= 'z') c -= 32;
+    if (c < 128 && _game.Takes(char(c))) [out appendFormat:@"%C", c];
+  }
+  return out;
+}
+
+- (BOOL)textField:(UITextField*)field shouldChangeCharactersInRange:(NSRange)range replacementString:(NSString*)string {
+  NSString* add = [self allowed:string];
+  const NSUInteger room = _game.longest - std::min<NSUInteger>(_game.longest, field.text.length - range.length);
+  if (add.length > room) add = [add substringToIndex:room];
+  if ([add isEqualToString:string]) {
+    dispatch_async(dispatch_get_main_queue(), ^{ [self changed]; });
+    return YES;
+  }
+  field.text = [field.text stringByReplacingCharactersInRange:range withString:add];
+  UITextPosition* at = [field positionFromPosition:field.beginningOfDocument offset:range.location + add.length];
+  if (at) field.selectedTextRange = [field textRangeFromPosition:at toPosition:at];
+  [self changed];
+  return NO;
+}
+
+- (void)changed {
+  _count.text = [NSString stringWithFormat:@"%lu/%u  ", (unsigned long)_field.text.length, _game.longest];
+  _done.enabled = _field.text.length > 0;  // (the game takes no empty text)
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField*)field {
+  [self doneTapped];
+  return NO;
+}
+
+- (void)doneTapped {
+  if (!_cover || _field.text.length == 0) return;
+  rt::KeyboardDone(_field.text.UTF8String ?: "");
+  [self close];
+}
+
+- (void)cancelTapped {
+  if (!_cover) return;
+  rt::KeyboardCancel();
+  [self close];
+}
+@end
+
+@implementation PSGame {
+  NSString* _isoPath;
+  NSUInteger _dlc;
+  UILabel* _status;
+  PSMetalView* _metal;
+  uint64_t _shownFrames;
+  uint64_t _sessionFrames0;  // the renderer's frame count when this session started (it counts across sessions)
+  CADisplayLink* _link;
+  BOOL _matchedRefresh;  // Match Screen Refresh Rate applies (30 or 40 fps)
+  int _matchStep;        // at 40 fps, what is asked for: 0: 40 Hz, 1: 80 Hz, 2: neither came out even, as without it
+  int _matchTicks, _matchUnevenWindows;
+  CFTimeInterval _matchStart;
+  uint64_t _matchEven, _matchUneven;
+  PSPerfOverlay* _overlay;
+  PSGameMenu* _menu;  // the gear button's settings (DESIGN.md: In-game overlay menu)
+  NSDate* _start;
+  ps::Profile _profile;  // who plays this session
+  BOOL _running;     // the recompiled game has been started
+  BOOL _quitting;
+  BOOL _paused;      // the app is out of the foreground: the game is paused
+  BOOL _firstFrame;  // the game has presented a frame
+  int _ticks;
+  dispatch_queue_t _queue;    // boot, then stop: in order
+  gpu::Renderer* _renderer;   // used by the game's GPU thread; deleted after the stop
+  CFTimeInterval _holdStart;  // Select + Start held since (0 = not held)
+  UIView* _quitNotice;
+  UIProgressView* _quitProgress;
+  UIView* _quitHint;  // "Hold [select] + [start] to quit", for 5 s from the first frame
+  UIView* _quitAsk;   // "Are you sure you want to quit?", from the in-game menu's Quit Game
+  UIStackView* _toasts;  // the messages under the gear, top to bottom (quit hint or hold-to-quit)
+  UIView* _heatWarning;  // "Temperature Warning" at the bottom, while the device is throttling
+  BOOL _thermalCapActive;
+  BOOL _heatDismissed;       // the player closed the warning: not again until the device cools down
+  UIView* _loadBox;  // "Building/Loading #/# pipelines" (DESIGN.md: Load screen)
+  PSKeyboardOverlay* _keyboard;  // a text field over the game's on-screen keyboard
+  NSOperationQueue* _gyroQueue;   // gyro steering's readings (nil: off)
+  UIInterfaceOrientation _gyroLandscape;
+  UILabel* _loadLabel;
+  UIProgressView* _loadBar;
+  std::atomic<uint64_t> _loadProgress;  // (done << 33) | (total << 1) | loading, from the prebuild's threads
+  std::atomic<bool> _loadQueued;
+  NSMutableArray* _observers;
+  // [perf] log line: the previous sample
+  CFTimeInterval _perfT;
+  double _perfCpu;
+  uint64_t _perfSwaps, _perfFrames, _perfBusyUs, _perfWaitUs;
+  gpu::MetalPresentStats _perfWork;  // the GPU thread's work counters at the window's start
+  uint64_t _perfPhase[gpu::kPhaseCount];  // the GPU thread's phase times (ns) at the window's start
+  uint64_t _perfMemWaits, _perfMemWaitsOnGpu;
+  uint64_t _perfTicks, _perfGameFrames;  // the game's own time (game_speed.h)
+}
+
+- (instancetype)initWithIsoPath:(NSString*)isoPath dlc:(NSUInteger)dlcCount {
+  if ((self = [super init])) {
+    _isoPath = isoPath;
+    _dlc = dlcCount;
+  }
+  return self;
+}
+
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+  return UIInterfaceOrientationMaskLandscape;
+}
+- (BOOL)prefersStatusBarHidden {
+  return YES;
+}
+// Not hidden: iOS ignores the edge protection below while the home indicator
+// is auto-hidden (b7: a swipe up left the game at once). It stays dimmed, as
+// in games that have edge protection.
+- (BOOL)prefersHomeIndicatorAutoHidden {
+  return NO;
+}
+// Edge protection, as games have: a swipe up from the bottom (home, app
+// switcher) or down from the top (Notification / Control Center) first only
+// shows its handle; a second swipe is needed, so a grip on the phone's edge
+// doesn't leave the game mid-race. (The launcher passes these questions on
+// to this screen while it is presented.)
+- (UIRectEdge)preferredScreenEdgesDeferringSystemGestures {
+  return UIRectEdgeBottom | UIRectEdgeTop;
+}
+
+- (void)viewDidLoad {
+  [super viewDidLoad];
+  self.view.backgroundColor = UIColor.blackColor;
+  _metal = [[PSMetalView alloc] initWithFrame:self.view.bounds];
+  _metal.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  _metal.backgroundColor = UIColor.blackColor;
+  // Touch on the game's own screens (a tap counts when the finger lifts; what is over the game has its own).
+  [_metal addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(gameTapped:)]];
+  [self.view addSubview:_metal];
+  _keyboard = [[PSKeyboardOverlay alloc] initWithHost:self.view];
+  // Errors and "Quitting…" only: the load screen is the pipeline prebuild's.
+  _status = PSBody(@"");
+  _status.hidden = YES;
+  _status.textAlignment = NSTextAlignmentCenter;
+  _status.translatesAutoresizingMaskIntoConstraints = NO;
+  [self.view addSubview:_status];
+  UILayoutGuide* g = self.view.safeAreaLayoutGuide;
+  [NSLayoutConstraint activateConstraints:@[
+    [_status.centerXAnchor constraintEqualToAnchor:g.centerXAnchor],
+    [_status.centerYAnchor constraintEqualToAnchor:g.centerYAnchor],
+    [_status.widthAnchor constraintLessThanOrEqualToAnchor:g.widthAnchor constant:-40],
+  ]];
+}
+
+- (void)gameTapped:(UITapGestureRecognizer*)tap {
+  if (!_running || _quitting) return;
+  const CGPoint p = [tap locationInView:_metal];
+  rt::TouchTap(p.x, p.y, _metal.bounds.size.width, _metal.bounds.size.height);
+}
+
+// Load screen (DESIGN.md): the hold-to-quit notice's text and progress bar,
+// centred, while the pipelines are built or loaded before the game starts.
+- (void)showLoadScreen {
+  if (_loadBox) return;
+  _loadLabel = [UILabel new];
+  _loadLabel.textColor = UIColor.whiteColor;
+  _loadLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+  _loadLabel.textAlignment = NSTextAlignmentCenter;
+  _loadBar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+  _loadBar.progressTintColor = PS_PRIMARY;
+  _loadBar.trackTintColor = [UIColor colorWithWhite:1 alpha:0.2];
+  UIStackView* content = [[UIStackView alloc] initWithArrangedSubviews:@[ _loadLabel, _loadBar ]];
+  content.axis = UILayoutConstraintAxisVertical;
+  content.spacing = 8;
+  UIView* box = PSMessageBox(content, UIEdgeInsetsMake(10, 16, 12, 16), 1);
+  box.userInteractionEnabled = NO;
+  [self.view addSubview:box];
+  UILayoutGuide* g = self.view.safeAreaLayoutGuide;
+  [NSLayoutConstraint activateConstraints:@[
+    [box.centerXAnchor constraintEqualToAnchor:g.centerXAnchor],
+    [box.centerYAnchor constraintEqualToAnchor:g.centerYAnchor],
+    [box.widthAnchor constraintGreaterThanOrEqualToConstant:260],
+  ]];
+  _loadBox = box;
+}
+
+- (void)updateLoadScreen {
+  _loadQueued = false;
+  uint64_t v = _loadProgress.load();
+  uint32_t done = uint32_t(v >> 33), total = uint32_t((v >> 1) & 0xFFFFFFFF);
+  BOOL loading = v & 1;
+  if (!total) return;  // (nothing to build: no screen)
+  [self showLoadScreen];
+  _loadLabel.text = [NSString stringWithFormat:@"%@ %u/%u pipelines", loading ? @"Loading" : @"Building", done, total];
+  [_loadBar setProgress:float(done) / float(total) animated:NO];
+}
+
+- (void)hideLoadScreen {
+  [_loadBox removeFromSuperview];
+  _loadBox = nil;
+}
+
+// "Quit game" hint (DESIGN.md): "Hold [View] + [Menu] to quit" under the
+// gear for 5 seconds once the game shows its first frame (after the pipeline
+// load screen). The controller icons are sized to the text.
+- (void)showQuitHint {
+  if (_quitHint || _quitNotice) return;
+  if (!PadConnected()) {  // (only with a controller: the gear still dims when it would have gone)
+    __weak PSGame* weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+      PSGame* me = weakSelf;
+      if (me && !me->_quitHint) me->_menu.dimmed = YES;
+    });
+    return;
+  }
+  UIFont* font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];  // (the quit notice's)
+  CGFloat iconSize = std::ceil(font.lineHeight * 1.3);  // (a quarter of the icon is room around it)
+  NSDictionary* attrs = @{NSFontAttributeName : font, NSForegroundColorAttributeName : UIColor.whiteColor};
+  NSMutableAttributedString* text = [[NSMutableAttributedString alloc] initWithString:@"Hold " attributes:attrs];
+  auto icon = ^(NSString* name, NSString* fallback) {
+    UIImage* img = [PSSvgImage(name, iconSize) imageWithTintColor:UIColor.whiteColor renderingMode:UIImageRenderingModeAlwaysOriginal];
+    if (!img) {
+      [text appendAttributedString:[[NSAttributedString alloc] initWithString:fallback attributes:attrs]];
+      return;
+    }
+    NSTextAttachment* a = [NSTextAttachment new];
+    a.image = img;
+    a.bounds = CGRectMake(0, (font.capHeight - iconSize) / 2, iconSize, iconSize);  // centred on the capitals
+    [text appendAttributedString:[NSAttributedString attributedStringWithAttachment:a]];
+  };
+  icon(@"xbox-7", @"Select");
+  [text appendAttributedString:[[NSAttributedString alloc] initWithString:@" + " attributes:attrs]];
+  icon(@"xbox-8", @"Start");
+  [text appendAttributedString:[[NSAttributedString alloc] initWithString:@" to quit" attributes:attrs]];
+  UILabel* label = [UILabel new];
+  label.attributedText = text;
+  label.textAlignment = NSTextAlignmentCenter;
+  UIView* box = PSMessageBox(label, UIEdgeInsetsMake(8, 16, 8, 16), 1);
+  box.userInteractionEnabled = NO;
+  [_toasts insertArrangedSubview:box atIndex:0];
+  _quitHint = box;
+  box.alpha = 0;
+  [UIView animateWithDuration:0.2 animations:^{ box.alpha = 1; }];
+  __weak PSGame* weakSelf = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+    PSGame* me = weakSelf;
+    if (me && me->_quitHint == box) [me hideQuitHint];
+  });
+}
+
+- (void)hideQuitHintNow {
+  if (_quitHint) [self hideQuitHint];
+}
+
+- (void)hideQuitHint {
+  UIView* box = _quitHint;
+  _quitHint = nil;
+  _menu.dimmed = YES;  // (from now on the gear stays out of the way)
+  [UIView animateWithDuration:0.3
+      animations:^{ box.alpha = 0; }
+      completion:^(BOOL) { [box removeFromSuperview]; }];
+}
+
+// Quit Game in the in-game menu (DESIGN.md): asks first, in the middle of the screen. The menu is
+// closed meanwhile; Cancel opens it again. (Holding Select + Start doesn't ask.)
+- (void)askQuit {
+  if (_quitAsk || _quitting) return;
+  UIView* cover = [[UIView alloc] initWithFrame:self.view.bounds];  // (taps beside it don't reach the game)
+  cover.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  UILabel* text = [UILabel new];
+  text.text = @"Are you sure you want to quit? Any unsaved progress will be lost.";
+  text.textColor = UIColor.whiteColor;
+  text.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];  // (as the other messages)
+  text.textAlignment = NSTextAlignmentCenter;
+  text.numberOfLines = 0;
+  __weak PSGame* weakSelf = self;
+  auto button = ^UIButton*(NSString* title, UIColor* back, void (^tapped)(PSGame*)) {
+    UIButton* b = [UIButton buttonWithType:UIButtonTypeSystem];
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    b.backgroundColor = back;
+    b.layer.cornerRadius = 10;
+    b.layer.cornerCurve = kCACornerCurveContinuous;
+    [b.heightAnchor constraintEqualToConstant:40].active = YES;
+    [b addAction:[UIAction actionWithHandler:^(UIAction*) {
+         PSGame* me = weakSelf;
+         if (!me || !me->_quitAsk) return;
+         UIView* ask = me->_quitAsk;
+         me->_quitAsk = nil;
+         [ask removeFromSuperview];
+         tapped(me);
+       }]
+        forControlEvents:UIControlEventTouchUpInside];
+    return b;
+  };
+  UIButton* cancel = button(@"Cancel", [UIColor colorWithWhite:1 alpha:0.15], ^(PSGame* me) { [me->_menu open]; });
+  UIButton* quit = button(@"Quit", UIColor.systemRedColor, ^(PSGame* me) { [me quit]; });
+  UIStackView* buttons = [[UIStackView alloc] initWithArrangedSubviews:@[ cancel, quit ]];
+  buttons.distribution = UIStackViewDistributionFillEqually;
+  buttons.spacing = 10;
+  UIStackView* content = [[UIStackView alloc] initWithArrangedSubviews:@[ text, buttons ]];
+  content.axis = UILayoutConstraintAxisVertical;
+  content.spacing = 16;
+  UIView* box = PSMessageBox(content, UIEdgeInsetsMake(18, 18, 18, 18), 1);
+  [cover addSubview:box];
+  NSLayoutConstraint* wide = [box.widthAnchor constraintEqualToConstant:300];
+  wide.priority = UILayoutPriorityDefaultHigh;
+  [NSLayoutConstraint activateConstraints:@[
+    [box.centerXAnchor constraintEqualToAnchor:cover.centerXAnchor],
+    [box.centerYAnchor constraintEqualToAnchor:cover.centerYAnchor],
+    [box.widthAnchor constraintLessThanOrEqualToAnchor:cover.widthAnchor constant:-32],
+    wide,
+  ]];
+  [self.view addSubview:cover];  // (over everything, the gear too)
+  _quitAsk = cover;
+  box.alpha = 0;
+  [UIView animateWithDuration:0.15 animations:^{ box.alpha = 1; }];
+}
+
+// "Quit game" (DESIGN.md): top-middle, background primary, rounded corners,
+// with a progress bar for the 3-second hold.
+- (void)showQuitNotice {
+  if (_quitNotice) return;
+  if (_quitHint) [self hideQuitHint];  // (the notice takes its place)
+  UILabel* text = [UILabel new];
+  text.text = @"Keep holding to quit game";
+  text.textColor = UIColor.whiteColor;
+  text.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+  text.textAlignment = NSTextAlignmentCenter;
+  _quitProgress = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+  _quitProgress.progressTintColor = PS_PRIMARY;
+  _quitProgress.trackTintColor = [UIColor colorWithWhite:1 alpha:0.2];
+  UIStackView* content = [[UIStackView alloc] initWithArrangedSubviews:@[ text, _quitProgress ]];
+  content.axis = UILayoutConstraintAxisVertical;
+  content.spacing = 8;
+  UIView* box = PSMessageBox(content, UIEdgeInsetsMake(10, 16, 12, 16), 1);
+  box.userInteractionEnabled = NO;
+  [box.widthAnchor constraintGreaterThanOrEqualToConstant:240].active = YES;
+  [_toasts insertArrangedSubview:box atIndex:0];  // (under the gear, whether or not it shows yet)
+  _quitNotice = box;
+}
+
+// Show once per hot period, on the thermal notification or an already-hot launch.
+- (void)checkHeat {
+  if (NSProcessInfo.processInfo.thermalState < NSProcessInfoThermalStateSerious) {
+    [_heatWarning removeFromSuperview];
+    _heatWarning = nil;
+    _heatDismissed = NO;  // (cooled down: it may warn again)
+    return;
+  }
+  if (!_heatDismissed && !_heatWarning && !_quitting) [self showHeatWarning];
+}
+
+- (void)showHeatWarning {
+  UIFont* font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleSubheadline]
+      scaledFontForFont:[UIFont systemFontOfSize:14 weight:UIFontWeightRegular]];
+  UIFont* bold = [UIFont systemFontOfSize:font.pointSize weight:UIFontWeightSemibold];
+  UIImageView* iconView = [[UIImageView alloc]
+      initWithImage:[[UIImage systemImageNamed:@"thermometer.sun.fill"
+                                 withConfiguration:[UIImageSymbolConfiguration configurationWithFont:bold
+                                                                                               scale:UIImageSymbolScaleMedium]]
+                        imageWithTintColor:[UIColor colorWithRed:1.0 green:0.55 blue:0.15 alpha:1]  // (the overlay's "Hot" orange)
+                             renderingMode:UIImageRenderingModeAlwaysOriginal]];
+  UILabel* title = [UILabel new];
+  title.text = @"Temperature Warning";
+  title.font = bold;
+  title.textColor = UIColor.whiteColor;
+  UILabel* sub = [UILabel new];
+  sub.text = @"Game is throttled to 30FPS. Restoring once thermals improve.";
+  sub.font = font;
+  sub.textColor = [UIColor colorWithWhite:1 alpha:0.9];
+  UIStackView* text = [[UIStackView alloc] initWithArrangedSubviews:@[ title, sub ]];
+  text.axis = UILayoutConstraintAxisVertical;
+  // Preserve the single-line font sizes. Only very narrow windows / large type
+  // need to scroll the text; normally the box grows to the complete message.
+  UIScrollView* textViewport = [UIScrollView new];
+  text.translatesAutoresizingMaskIntoConstraints = NO;
+  [textViewport addSubview:text];
+  NSLayoutConstraint* naturalWidth = [textViewport.widthAnchor constraintEqualToAnchor:text.widthAnchor];
+  naturalWidth.priority = UILayoutPriorityDefaultHigh;
+  [NSLayoutConstraint activateConstraints:@[
+    [text.leadingAnchor constraintEqualToAnchor:textViewport.contentLayoutGuide.leadingAnchor],
+    [text.trailingAnchor constraintEqualToAnchor:textViewport.contentLayoutGuide.trailingAnchor],
+    [text.topAnchor constraintEqualToAnchor:textViewport.contentLayoutGuide.topAnchor],
+    [text.bottomAnchor constraintEqualToAnchor:textViewport.contentLayoutGuide.bottomAnchor],
+    [text.widthAnchor constraintEqualToConstant:ceil(MAX(title.intrinsicContentSize.width, sub.intrinsicContentSize.width))],
+    [textViewport.heightAnchor constraintEqualToAnchor:text.heightAnchor],
+    naturalWidth,
+  ]];
+  [iconView setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+  [iconView setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+  UIButtonConfiguration* c = [UIButtonConfiguration filledButtonConfiguration];
+  c.attributedTitle = [[NSAttributedString alloc] initWithString:@"Dismiss" attributes:@{NSFontAttributeName : bold}];
+  c.baseBackgroundColor = [UIColor colorWithWhite:1 alpha:0.2];
+  c.baseForegroundColor = UIColor.whiteColor;
+  c.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+  c.contentInsets = NSDirectionalEdgeInsetsMake(4, 14, 4, 14);
+  UIButton* dismiss = [UIButton buttonWithConfiguration:c primaryAction:nil];
+  [dismiss setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+  [dismiss setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+  __weak PSGame* weakSelf = self;
+  [dismiss addAction:[UIAction actionWithHandler:^(UIAction*) { [weakSelf dismissHeatWarning]; }]
+      forControlEvents:UIControlEventTouchUpInside];
+  UIStackView* content = [[UIStackView alloc] initWithArrangedSubviews:@[ iconView, textViewport, dismiss ]];
+  content.alignment = UIStackViewAlignmentCenter;
+  content.spacing = 20;
+  UIView* box = PSMessageBox(content, UIEdgeInsetsMake(10, 14, 10, 12), kHeatOpacity);
+  [self.view addSubview:box];
+  [NSLayoutConstraint activateConstraints:@[
+    [box.centerXAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.centerXAnchor],
+    [box.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-12],
+    [box.widthAnchor constraintLessThanOrEqualToAnchor:self.view.safeAreaLayoutGuide.widthAnchor constant:-24],
+  ]];
+  _heatWarning = box;
+  box.alpha = 0;
+  [UIView animateWithDuration:0.2 animations:^{ box.alpha = 1; }];
+  PS_LOG("perf", "heat warning shown (thermal state %s)", ThermalName().UTF8String);
+}
+
+- (void)dismissHeatWarning {
+  UIView* box = _heatWarning;
+  if (!box) return;
+  _heatWarning = nil;
+  _heatDismissed = YES;
+  box.userInteractionEnabled = NO;
+  PS_LOG("perf", "heat warning dismissed");
+  [UIView animateWithDuration:0.2
+      animations:^{
+        box.alpha = 0;
+      }
+      completion:^(BOOL) { [box removeFromSuperview]; }];
+}
+
+- (void)hideQuitNotice {
+  [_quitNotice removeFromSuperview];
+  _quitNotice = nil;
+  _quitProgress = nil;
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+  [super viewDidAppear:animated];
+  [self setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+  [self setNeedsUpdateOfHomeIndicatorAutoHidden];
+  UIViewController* root = self.view.window.rootViewController;  // (the launcher: it answers for this screen)
+  [root setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+  [root setNeedsUpdateOfHomeIndicatorAutoHidden];
+  if (@available(iOS 16.0, *)) {
+    [self setNeedsUpdateOfSupportedInterfaceOrientations];
+    UIWindowSceneGeometryPreferencesIOS* p =
+        [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskLandscape];
+    [self.view.window.windowScene requestGeometryUpdateWithPreferences:p errorHandler:nil];
+  }
+  if (_start) return;
+  _start = NSDate.date;
+  _profile = ps::ActiveProfile(PSStd(PSSaveDir()));
+  UIApplication.sharedApplication.idleTimerDisabled = YES;
+  _overlay = [[PSPerfOverlay alloc] initInView:self.view];
+  __weak PSGame* weakMenuSelf = self;
+  _menu = [[PSGameMenu alloc] initInView:self.view apply:^(NSString* what) { [weakMenuSelf applyLive:what]; }];
+  // The messages under the gear, stacked so they never cover each other.
+  _toasts = [UIStackView new];
+  _toasts.axis = UILayoutConstraintAxisVertical;
+  _toasts.alignment = UIStackViewAlignmentCenter;
+  _toasts.spacing = 8;
+  _toasts.translatesAutoresizingMaskIntoConstraints = NO;
+  [self.view addSubview:_toasts];
+  [NSLayoutConstraint activateConstraints:@[
+    [_toasts.topAnchor constraintEqualToAnchor:_menu.gear.bottomAnchor constant:8],
+    [_toasts.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+    [_toasts.widthAnchor constraintLessThanOrEqualToAnchor:self.view.widthAnchor constant:-40],
+  ]];
+  _shownFrames = gpu::GetMetalStats().frames;  // counts on from an earlier session
+  _sessionFrames0 = _shownFrames;
+  _queue = dispatch_queue_create("ps.game", DISPATCH_QUEUE_SERIAL);
+  _observers = [NSMutableArray array];
+  PSSettings* settings = PSSettings.shared;
+  g_leftDeadzone = float([PSSettings deadzoneFraction:settings.leftStickDeadzone]);
+  g_rightDeadzone = float([PSSettings deadzoneFraction:settings.rightStickDeadzone]);
+  g_rumbleScale = settings.rumble ? float(settings.rumbleStrength) : 0.f;
+  rt::InputSetProvider(PadProvider);
+  for (GCController* c in GCController.controllers) WatchController(c);
+  RefreshPads();
+  rt::InputSetRumbleSink(RumbleSink);
+  [self startGyro];
+  for (GCController* c in GCController.controllers)
+    PS_LOG("input", "controller: %s", c.vendorName.UTF8String ?: "unnamed");
+  [_observers addObject:[NSNotificationCenter.defaultCenter addObserverForName:GCControllerDidConnectNotification
+                                                                         object:nil queue:nil
+                                                                     usingBlock:^(NSNotification* n) {
+    GCController* c = n.object;
+    PS_LOG("input", "controller connected: %s", c.vendorName.UTF8String ?: "unnamed");
+    WatchController(c);
+    RefreshPads();
+  }]];
+  __weak PSGame* weakQuitSelf = self;
+  [_observers addObject:[NSNotificationCenter.defaultCenter addObserverForName:GCControllerDidDisconnectNotification
+                                                                         object:nil queue:nil
+                                                                     usingBlock:^(NSNotification* n) {
+    GCController* c = n.object;
+    PS_LOG("input", "controller disconnected: %s", c.vendorName.UTF8String ?: "unnamed");
+    if (!PadConnected()) [weakQuitSelf hideQuitHintNow];  // (it is only for a controller)
+    for (PSRumbleMotor* m in [g_rumbleMotors objectForKey:c]) [m stop];
+    [g_rumbleMotors removeObjectForKey:c];
+    RefreshPads();
+  }]];
+  __weak PSGame* weakSelf = self;
+  PS_LOG("perf", "thermal state: %s", ThermalName().UTF8String);
+  UIDevice.currentDevice.batteryMonitoringEnabled = YES;  // (or it reports no level and no charging state)
+  PS_LOG("perf", "device: %s", DeviceConditions(nil).c_str());
+  [_observers addObject:[NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoThermalStateDidChangeNotification
+                                                                         object:nil queue:NSOperationQueue.mainQueue
+                                                                     usingBlock:^(NSNotification* n) {
+    PS_LOG("perf", "thermal state: %s", ThermalName().UTF8String);
+    [weakSelf applyFrameRate];
+    [weakSelf checkHeat];
+  }]];
+  // Background pause: the app (or its scene) leaves the foreground when the
+  // player pulls up to the home screen, switches apps, opens Control Center
+  // or takes a call. Both notifications of each kind may arrive: pause and
+  // resume ignore repeats.
+  for (NSNotificationName name in @[ UIApplicationWillResignActiveNotification, UISceneWillDeactivateNotification ])
+    [_observers addObject:[NSNotificationCenter.defaultCenter addObserverForName:name
+                                                                           object:nil
+                                                                            queue:NSOperationQueue.mainQueue
+                                                                       usingBlock:^(NSNotification* n) {
+      [weakSelf pauseGame];
+    }]];
+  for (NSNotificationName name in @[ UIApplicationDidBecomeActiveNotification, UISceneDidActivateNotification ])
+    [_observers addObject:[NSNotificationCenter.defaultCenter addObserverForName:name
+                                                                           object:nil
+                                                                            queue:NSOperationQueue.mainQueue
+                                                                       usingBlock:^(NSNotification* n) {
+      [weakSelf resumeGame];
+    }]];
+  _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
+  [self applyFrameRate];
+  [self checkHeat];
+  [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+  PS_LOG("game", "session start: %s (DLC packages: %lu)", _isoPath.fileSystemRepresentation, (unsigned long)_dlc);
+
+  NSString* iso = _isoPath;
+  dispatch_async(_queue, ^{
+    NSString* text = [self mountIso:iso];
+    if (text) {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        self->_status.text = text;
+        self->_status.hidden = NO;
+      });
+      return;
+    }
+    // Pipelines the game made in earlier sessions, before it starts.
+    // Kept in Documents/cache (pipelines.bin, .metalar, .stamp), which the
+    // game also sees as its cache drive.
+    NSFileManager* fm = NSFileManager.defaultManager;
+    NSString* pipeDir = [PSRoot() stringByAppendingPathComponent:@"cache"];
+    [fm createDirectoryAtPath:pipeDir withIntermediateDirectories:YES attributes:nil error:nil];
+    {  // (0.0.7 kept them in Application Support/pipelines: the record moves over once)
+      NSString* support = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+      NSString* oldDir = [support stringByAppendingPathComponent:@"pipelines"];
+      NSString* oldRec = [oldDir stringByAppendingPathComponent:@"pipelines.bin"];
+      NSString* newRec = [pipeDir stringByAppendingPathComponent:@"pipelines.bin"];
+      if ([fm fileExistsAtPath:oldRec] && ![fm fileExistsAtPath:newRec]) {
+        NSError* moveErr = nil;
+        if ([fm moveItemAtPath:oldRec toPath:newRec error:&moveErr])
+          PS_LOG("metal", "prebuild: pipeline record moved to %s", newRec.fileSystemRepresentation);
+        else
+          PS_LOG("metal", "prebuild: pipeline record not moved: %s", moveErr.localizedDescription.UTF8String);
+      }
+      if ([fm fileExistsAtPath:oldDir]) [fm removeItemAtPath:oldDir error:nil];  // (its archive was never written)
+    }
+    __weak PSGame* weakSelf = self;
+    PSSettings* settings = PSSettings.shared;
+    gpu::MetalOptions metal;
+    metal.resolutionScale = float(settings.drawnScale / 100);  // (percent of the game's 1280x720)
+    metal.metalFx = settings.upscales;
+    metal.outputScale = float(settings.renderScale) / 100.f;
+    metal.widthFactor = float(PSSettings.fillWidthFactor);  // (Aspect Ratio "fill": the screen's shape, drawn wider)
+    metal.aa = RendererAA(settings.usedAntiAliasing);
+    metal.anisotropy = uint32_t(std::max(1, settings.anisotropicFiltering.intValue));  // ("off": 1)
+    metal.frameBuffer = settings.frameBuffer;
+    metal.tripleBuffer = settings.frameBuffer && settings.tripleBuffer;
+    metal.holdLate = settings.holdLateFrames;
+    gpu::PrebuildMetalPipelines(PSStd(pipeDir), metal.aa, [weakSelf](uint32_t done, uint32_t total, bool loading) {
+      PSGame* me = weakSelf;
+      if (!me) return;
+      me->_loadProgress = (uint64_t(done) << 33) | (uint64_t(total) << 1) | (loading ? 1 : 0);
+      if (me->_loadQueued.exchange(true)) return;  // (one update queued at a time)
+      dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf updateLoadScreen]; });
+    });
+    dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf hideLoadScreen]; });
+    if (self->_quitting) return;
+
+    std::string err;
+    PSSettings* st = PSSettings.shared;
+    rt::SetReflectionSettings(uint32_t(st.reflectionScale), uint32_t(st.reflectionUpdateRate));
+    rt::SetShadowQuality(uint32_t(st.shadowQuality));
+    rt::SetAppliedTitleUpdateDir(PSStd(PSAppliedTuDir()));
+    rt::SetMotionBlur(st.motionBlur);
+    rt::SetMovieSkips(st.skipStartupVideos, st.skipCareerVideos);
+    {  // Built-in mods
+      rt::ModChoice mods;
+      if ([st.handlingMod isEqualToString:@"noob"]) mods.handling = rt::Handling::NoobsOverhaul;
+      if ([st.handlingMod isEqualToString:@"sharp"]) mods.handling = rt::Handling::SharpDriving;
+      mods.multiUnlocker = st.multiUnlocker;
+      if (st.economyMod)
+        mods.economy = [st.economyDifficulty isEqualToString:@"grinder"]   ? rt::Economy::Grinder
+                       : [st.economyDifficulty isEqualToString:@"sponsor"] ? rt::Economy::Sponsor
+                       : [st.economyDifficulty isEqualToString:@"sheik"]   ? rt::Economy::Sheik
+                                                                           : rt::Economy::Ryo;
+      mods.hardcoreKings = st.hardcoreKings;
+      auto is = [&](NSString* name, NSString* value) { return bool([[st modOption:name] isEqualToString:value]); };
+      auto level = [&](NSString* name) {
+        return is(name, @"extreme") ? rt::Level::Extreme : is(name, @"hard") ? rt::Level::Hard : rt::Level::Normal;
+      };
+      mods.noob.fastSteering = is(@"noobSteering", @"fast");
+      mods.noob.ai = level(@"noobAi");
+      mods.noob.drift = level(@"noobDrift");
+      mods.noob.gameGrip = is(@"noobGrip", @"1.0");
+      mods.noob.hardcoreDamage = is(@"noobDamage", @"hardcore");
+      mods.noob.noTopSpeed = is(@"noobTopSpeed", @"removed");
+      mods.noob.fastShift = is(@"noobFastShift", @"on");
+      mods.noob.driftAllCars = is(@"noobDriftAllCars", @"on");
+      mods.noob.driftEqual = is(@"noobDriftEqual", @"on");
+      mods.noob.nitrous = is(@"noobNitrous", @"on");
+      mods.noob.mcLarenSound = is(@"noobMcLarenSound", @"on");
+      mods.sharpNoAssists = is(@"sharpNoAssists", @"on");
+      mods.kingsReduced = is(@"kingsReduced", @"on");
+      mods.repairCosts = is(@"economyCostScript", @"on");
+      mods.repairMarkers = is(@"economyRepairMarkers", @"increased")   ? rt::RepairMarkers::More
+                           : is(@"economyRepairMarkers", @"decreased") ? rt::RepairMarkers::Fewer
+                                                                       : rt::RepairMarkers::Game;
+      mods.unlocker.boosterCars = is(@"unlockerBoosterCars", @"on");
+      mods.unlocker.boosterFree = is(@"unlockerBoosterPrices", @"free");
+      mods.unlocker.boosterFromStart = is(@"unlockerBoosterUnlock", @"start");
+      mods.unlocker.collectorCars = is(@"unlockerCollectorCars", @"on");
+      mods.unlocker.collectorDays = is(@"unlockerCollectorDays", @"on");
+      mods.steeringFix = st.steeringFix;
+      mods.hoodCam = st.hoodCam;
+      rt::SetMods(mods);
+      auto pack = [](BOOL on, NSString* name) -> std::string {
+        NSString* path = on && PSSettings.hdSupported ? [NSBundle.mainBundle pathForResource:name ofType:@"pak"] : nil;
+        return path ? path.fileSystemRepresentation : "";
+      };
+      rt::SetHdTextures(pack(st.hdUi, @"hdui"), pack(st.hdLiveries, @"hdliveries"));
+    }
+    {  // Cheats
+      rt::CheatChoice cheats;
+      ReadCheatSwitches(st, cheats);
+      rt::SetCheats(cheats);
+    }
+    {  // Aspect Ratio: "fill" widens the game's view to the screen's shape
+      CGSize px = UIScreen.mainScreen.nativeBounds.size;
+      double screen = std::max(px.width, px.height) / std::max(1.0, double(std::min(px.width, px.height)));
+      rt::SetAspectFill([st.aspectRatio isEqualToString:@"fill"] ? screen : 0);
+    }
+    {  // Who plays: the launcher's active profile, with its own saves
+      const ps::Profile& active = self->_profile;
+      rt::Profile who;
+      if (!active.folder.empty()) who.gamertag = active.name, who.xuid = active.xuid, who.saveDir = active.dir;
+      rt::SetProfile(who);
+    }
+    bool ok = rt::Boot(PSStd(iso), PSStd(PSRoot()), &err);
+    if (!ok) PS_LOG("game", "boot failed: %s", err.c_str());
+    if (ok) {
+      PSAudioStart();
+      __block void* layer = nullptr;
+      dispatch_sync(dispatch_get_main_queue(), ^{ layer = (__bridge void*)self->_metal.layer; });
+      self->_renderer = gpu::CreateMetalRenderer(gpu::Memory{rt::g_base}, layer, metal);
+      rt::GpuSetRenderer(self->_renderer);
+      self->_running = YES;  // read by the stop, which runs after this on the same queue
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (self->_quitting) return;
+      if (!ok) {
+        self->_status.text = [NSString stringWithFormat:@"The game could not start: %@", PSNS(err)];
+        self->_status.hidden = NO;
+      }
+    });
+  });
+}
+
+// Mounts the disc and checks the files the game needs first.
+- (NSString*)mountIso:(NSString*)path {
+  std::string err;
+  auto img = ps::XdvdfsImage::Open(PSStd(path), &err);
+  if (!img) {
+    PS_LOG("game", "ISO mount failed: %s", err.c_str());
+    return [NSString stringWithFormat:@"Could not mount the ISO: %@", PSNS(err)];
+  }
+  ps::XdvdfsImage::Entry xex;
+  if (!img->Find("default.xex", &xex)) return @"default.xex is missing from the disc.";
+  std::vector<uint8_t> hdr(std::min<uint32_t>(xex.size, 0x10000));
+  img->Read(xex, 0, hdr.data(), hdr.size());
+  uint32_t tid = 0, mid = 0, region = 0, ep = 0, base = 0;
+  ps::ParseXexIds(hdr.data(), hdr.size(), &tid, &mid, &region, &ep, &base);
+
+  // Count every file on the disc (also exercises the directory reader).
+  size_t files = 0, dirs = 0;
+  uint64_t bytes = 0;
+  std::vector<ps::XdvdfsImage::Entry> stack{img->Root()};
+  while (!stack.empty()) {
+    auto d = stack.back();
+    stack.pop_back();
+    for (const auto& e : img->List(d)) {
+      if (e.isDir()) { dirs++; stack.push_back(e); }
+      else { files++; bytes += e.size; }
+    }
+  }
+  const char* required[] = {"Movies/ea_bumper_english_ntsc.vp6", "Movies/attract_english_ntsc.vp6", "NFS"};
+  int missing = 0;
+  for (const char* r : required) {
+    ps::XdvdfsImage::Entry e;
+    if (!img->Find(r, &e)) {
+      PS_LOG("game", "missing on disc: %s", r);
+      missing++;
+    }
+  }
+  PS_LOG("game", "ISO mounted at 0x%llx: default.xex %u bytes, title %08X media %08X entry %08X base %08X; %zu files, %zu dirs, %llu bytes; %d required missing",
+         (unsigned long long)img->partitionBase(), xex.size, tid, mid, ep, base, files, dirs,
+         (unsigned long long)bytes, missing);
+  if (missing) return @"Some required game files are missing from the ISO.";
+  return nil;  // ready to boot
+}
+
+// The Frame Rate setting: the game's swaps are paced to it, and the screen
+// refreshes at a rate it divides (40 and 120 fps: 120 Hz).
+- (void)applyFrameRate {
+  if (!_link || _quitting) return;
+  NSInteger fps = PSSettings.shared.frameRate;
+  if (!PSSettings.screenIs120Hz && (fps == 40 || fps == 120)) fps = 60;
+  BOOL limited = fps > 30 && NSProcessInfo.processInfo.thermalState >= NSProcessInfoThermalStateSerious;
+  if (limited) fps = 30;
+  if (limited != _thermalCapActive) {
+    _thermalCapActive = limited;
+    PS_LOG("perf", "thermal FPS cap %s; effective %ld fps (selected %ld)", limited ? "engaged" : "released",
+           (long)fps, (long)PSSettings.shared.frameRate);
+    [_menu refreshIfOpen];
+  }
+  rt::GpuSetFrameRate(uint32_t(fps));
+  // Match Screen Refresh Rate: iOS may run the screen as slowly as is asked for
+  // here, but picks the rate itself. Asked for exactly 40 Hz (b21) it showed the
+  // frames on a 60 Hz beat, 33 and 17 ms by turns. So at 40 fps the frames are
+  // watched, and another rate asked for if they don't come evenly (judgeMatch).
+  _matchedRefresh = PSSettings.shared.matchRefresh && PSSettings.screenIs120Hz && (fps == 30 || fps == 40);
+  _matchStart = 0;
+  if (_matchedRefresh && fps == 30) _link.preferredFrameRateRange = CAFrameRateRangeMake(30, 30, 30);
+  else if (_matchedRefresh && _matchStep == 0) _link.preferredFrameRateRange = CAFrameRateRangeMake(40, 120, 40);
+  else if (_matchedRefresh && _matchStep == 1) _link.preferredFrameRateRange = CAFrameRateRangeMake(80, 80, 80);
+  else if (fps == 40 || fps == 120) _link.preferredFrameRateRange = CAFrameRateRangeMake(80, 120, 120);
+  else if (fps == 60) _link.preferredFrameRateRange = CAFrameRateRangeMake(60, 60, 60);
+  else _link.preferredFrameRateRange = CAFrameRateRangeMake(30, 60, 60);
+}
+
+// Match Screen Refresh Rate at 40 fps: whether the frames come evenly, in windows
+// of 4 s. Two in a row with most of them uneven: the next rate is asked for.
+- (void)judgeMatch:(const gpu::MetalPresentStats&)st at:(CFTimeInterval)now {
+  if (!_matchedRefresh || _matchStep >= 2 || _paused || rt::GpuFrameRate() != 40) {
+    _matchStart = 0;
+    return;
+  }
+  const uint64_t even = st.paceEven, uneven = st.paceLonger + st.paceShorter;
+  _matchTicks++;
+  const double secs = now - _matchStart;
+  if (_matchStart > 0 && secs < 4) return;
+  const uint64_t e = even - _matchEven, u = uneven - _matchUneven;
+  const bool whole = _matchStart > 0 && secs < 6 && e + u >= 100;  // (not over a pause or a load)
+  const double hz = secs > 0 ? _matchTicks / secs : 0;
+  _matchStart = now, _matchTicks = 0, _matchEven = even, _matchUneven = uneven;
+  if (!whole) return;
+  if (e >= u) {
+    _matchUnevenWindows = 0;
+    return;
+  }
+  if (++_matchUnevenWindows < 2) return;
+  _matchUnevenWindows = 0;
+  PS_LOG("perf", "screen rate: asked for %d Hz, the display link ran at %.0f Hz and %.0f%% of frames were even; now asking for %s",
+         _matchStep ? 80 : 40, hz, 100.0 * e / (e + u), _matchStep ? "80-120 Hz" : "80 Hz");
+  _matchStep++;
+  [self applyFrameRate];
+}
+
+// The in-game menu changed a setting: it takes effect from the next frame.
+- (void)applyLive:(NSString*)what {
+  PSSettings* st = PSSettings.shared;
+  PS_LOG("game", "in-game menu: %s", what.UTF8String);
+  if ([what isEqualToString:@"quit"]) {
+    [self askQuit];
+  } else if ([what isEqualToString:@"fps"] || [what isEqualToString:@"refresh"]) {
+    _matchStep = _matchUnevenWindows = 0;
+    [self applyFrameRate];
+  } else if ([what isEqualToString:@"opacity"]) {
+    [_overlay applyBackgroundOpacity];
+  } else if ([what isEqualToString:@"overlay"]) {  // shown afresh, under the menu
+    [_overlay stop];
+    _overlay = [[PSPerfOverlay alloc] initInView:self.view below:_menu.gear];
+  } else if ([what isEqualToString:@"pacing"]) {
+    gpu::SetLivePacing(st.frameBuffer, st.frameBuffer && st.tripleBuffer, st.holdLateFrames);
+  } else if ([what isEqualToString:@"aniso"]) {
+    gpu::SetLiveAnisotropy(uint32_t(std::max(1, st.anisotropicFiltering.intValue)));
+  } else if ([what isEqualToString:@"upscaling"]) {
+    gpu::SetLiveUpscaling(st.upscales, float(st.drawnScale / 100));
+    gpu::SetLiveAntiAliasing(RendererAA(st.usedAntiAliasing));  // (Bilinear and TAA go off with it, and come back)
+    [_overlay readSizes];
+  } else if ([what isEqualToString:@"aa"]) {
+    gpu::SetLiveAntiAliasing(RendererAA(st.usedAntiAliasing));
+  } else if ([what isEqualToString:@"motionBlur"]) {
+    rt::SetMotionBlur(st.motionBlur);
+  } else if ([what isEqualToString:@"reflectionRate"]) {
+    rt::SetReflectionRate(uint32_t(st.reflectionUpdateRate));
+  } else if ([what isEqualToString:@"reflections"]) {
+    rt::ChangeReflectionQuality(uint32_t(st.reflectionScale));  // (at the game's next frame)
+  } else if ([what isEqualToString:@"shadows"]) {
+    rt::ChangeShadowQuality(uint32_t(st.shadowQuality));
+  } else if ([what isEqualToString:@"cheats"]) {
+    rt::CheatChoice cheats;
+    ReadCheatSwitches(st, cheats);
+    rt::ChangeCheats(cheats);
+  }
+}
+
+- (void)tick:(CADisplayLink*)l {
+  // The grid frames are timed on is the panel's finest, however rarely this
+  // link is called (Match Screen Refresh Rate: each 25 or 33 ms); at 80 Hz it
+  // is that rate's own.
+  double refresh = l.duration;
+  const double step = l.targetTimestamp - l.timestamp;
+  if (_matchedRefresh && step > 0.0115 && step < 0.0135)
+    refresh = 1.0 / 80;
+  else if (_matchedRefresh && step > 0.02)
+    refresh = 1.0 / (NSProcessInfo.processInfo.lowPowerModeEnabled ? 60 : std::max<NSInteger>(60, UIScreen.mainScreen.maximumFramesPerSecond));
+  gpu::SetDisplayTiming(l.timestamp, refresh);  // (frame pacing lines frames up with the screen's refreshes)
+  {  // the guest's vblanks keep in step with the screen (same refresh, on the runtime's clock)
+    double steady = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    rt::GpuSetDisplayVsync(l.timestamp + (steady - CACurrentMediaTime()), refresh);
+  }
+  // Hold Select + Start for 3 seconds to quit to the launcher (no confirmation).
+  if (PollControllers(false)) {
+    CFTimeInterval now = CACurrentMediaTime();
+    if (_holdStart == 0) {
+      _holdStart = now;
+      [self showQuitNotice];
+    }
+    float p = (float)((now - _holdStart) / 3.0);
+    [_quitProgress setProgress:std::min(p, 1.f) animated:NO];
+    if (p >= 1) {
+      [self quit];
+      return;
+    }
+  } else if (_holdStart != 0) {
+    _holdStart = 0;
+    [self hideQuitNotice];
+  }
+  // The overlay counts frames the game presented, not display refreshes.
+  gpu::MetalPresentStats st = gpu::GetMetalStats();
+  if (st.frames != _shownFrames) {
+    if (!_firstFrame) _status.hidden = YES;
+    if (!_firstFrame && !_quitting) {
+      _menu.available = YES;
+      [self showQuitHint];
+    }
+    _firstFrame = YES;
+    // (several since the last call, when the link runs as slowly as the game)
+    for (uint64_t n = std::min<uint64_t>(st.frames - _shownFrames, 4); n; n--)
+      [_overlay frameRendered:l.targetTimestamp - l.timestamp];
+    _shownFrames = st.frames;
+  }
+  if (_running) [self judgeMatch:st at:l.timestamp];
+  if (_running && !_quitting) [_keyboard tickWithPad:PadConnected()];
+  if (_gyroQueue) {  // (the phone turned over: level is the other way)
+    const UIInterfaceOrientation o = self.view.window.windowScene.interfaceOrientation;
+    if (o != _gyroLandscape) {
+      _gyroLandscape = o;
+      [PSGyro setLandscape:o];
+    }
+  }
+  if (!_running || ++_ticks % 30) return;
+  unsigned long long swaps = rt::GpuSwapCount();
+  static const bool dumpThreads = getenv("PS_GPU_DIAGNOSTICS") != nullptr;
+  if (dumpThreads && _ticks % 600 == 0) {
+    PS_LOG("game", "running %.0fs, %llu swaps, %llu presented, gpu %.2f ms", -_start.timeIntervalSinceNow, swaps,
+           (unsigned long long)(st.frames - _sessionFrames0), st.gpuMs);
+    rt::DumpThreads();
+  }
+  [self logPerf:st swaps:swaps];
+}
+
+// Gyro steering (Gyro.h): the phone's steering goes to the game 100 times a second, from a queue of
+// its own; the game adds it to the left stick in a race (src/runtime/gyro.h).
+- (void)startGyro {
+  PSSettings* st = PSSettings.shared;
+  rt::SetGyroSteering(false, 0);
+  if (!st.gyroSteering) return;
+  if (!PSGyro.available) {
+    PS_LOG("gyro", "steering is on but this device has no gyroscope");
+    return;
+  }
+  const double center = st.gyroCenter, maxRotation = double(st.gyroMaxRotation), deadzone = st.gyroDeadzone;
+  _gyroQueue = [NSOperationQueue new];
+  _gyroQueue.name = @"ps.gyro";
+  _gyroQueue.maxConcurrentOperationCount = 1;
+  _gyroQueue.qualityOfService = NSQualityOfServiceUserInteractive;
+  _gyroLandscape = self.view.window.windowScene.interfaceOrientation;  // (none yet: tick: gives it)
+  [PSGyro startOn:_gyroQueue
+        landscape:_gyroLandscape
+          reading:^(PSGyroReading r) {
+            rt::SetGyroSteering(true, float([PSGyro steering:r.roll center:center maxRotation:maxRotation deadzone:deadzone]));
+          }];
+  PS_LOG("gyro", "steering on: max rotation %ld, deadzone %g, straight %.1f degrees right of level%s",
+         (long)st.gyroMaxRotation, deadzone, center, st.gyroCalibrated ? " (calibrated)" : " (not calibrated)");
+}
+
+- (void)stopGyro {
+  if (!_gyroQueue) return;
+  [PSGyro stop];
+  [_gyroQueue cancelAllOperations];
+  _gyroQueue = nil;
+  rt::SetGyroSteering(false, 0);
+}
+
+// Leaving the foreground: no GPU work may be submitted from the background,
+// and the game should not see the time away pass. The GPU thread finishes the
+// work in flight and holds (rt::PauseGame waits for that, up to 1 s).
+- (void)pauseGame {
+  if (_paused || _quitting) return;
+  _paused = YES;
+  PS_LOG("game", "app leaving the foreground: pausing the game");
+  // (while still booting there may be no GPU thread to wait for yet: it holds
+  // as soon as it starts)
+  rt::PauseGame(std::chrono::milliseconds(_running ? 1000 : 50));
+  PSAudioPause();
+  StopRumble();
+}
+
+- (void)resumeGame {
+  if (!_paused) return;
+  _paused = NO;
+  PS_LOG("game", "app back in the foreground: resuming the game");
+  PSAudioResume();
+  rt::ResumeGame();
+  _perfT = 0;  // (the [perf] line restarts its window: the time away is not frame time)
+}
+
+// Every 10 s: frame rate, where the time goes (CPU per thread, GPU) and the
+// thermal state, for checking headroom.
+- (void)logPerf:(const gpu::MetalPresentStats&)st swaps:(uint64_t)swaps {
+  CFTimeInterval now = CACurrentMediaTime();
+  if (_perfT == 0) {
+    _perfT = now;
+    _perfCpu = ProcessCpuSeconds();
+    _perfSwaps = swaps;
+    _perfFrames = st.frames;
+    _perfBusyUs = st.gpuBusyUs;
+    _perfWaitUs = st.gpuWaitUs;
+    _perfWork = st;
+    for (uint32_t i = 0; i < gpu::kPhaseCount; i++) _perfPhase[i] = gpu::g_phaseNs[i].load();
+    _perfMemWaits = gpu::g_memWaits.load();
+    _perfMemWaitsOnGpu = gpu::g_memWaitsOnGpu.load();
+    rt::GameTicks(&_perfTicks, &_perfGameFrames);
+    rt::GpuWaitReport(0);  // (starts its window)
+    rt::GuestThreadCpuReport(0, 0, nullptr);  // (starts its window)
+    rt::ObjectWaitReport(0);  // (starts its window)
+    return;
+  }
+  double secs = now - _perfT;
+  if (secs < 10) return;
+  double cpu = ProcessCpuSeconds();
+  uint64_t frames = st.frames - _perfFrames;
+  double fps = frames / secs;
+  double gpuMs = frames ? (st.gpuBusyUs - _perfBusyUs) / 1000.0 / frames : 0;
+  double waitMs = frames ? (st.gpuWaitUs - _perfWaitUs) / 1000.0 / frames : 0;
+  double guestTotal = 0;
+  std::string threads = rt::GuestThreadCpuReport(secs, 6, &guestTotal);
+  double procPct = cpu >= 0 && _perfCpu >= 0 ? 100.0 * (cpu - _perfCpu) / secs : -1;
+  uint64_t ticks, tickFrames;
+  rt::GameTicks(&ticks, &tickFrames);
+  PS_LOG("perf", "%.1f fps (%.1f game frames/s, cap %u), gpu %.1f ms/frame busy, gpu thread waits %.1f ms/frame; "
+         "cpu %.0f%% (guest threads %.0f%%: %s); thermal %s; %.0f MiB (Metal %.0f MiB); game speed %.3fx",
+         fps, (swaps - _perfSwaps) / secs, rt::GpuFrameRate(), gpuMs, waitMs, procPct, guestTotal, threads.c_str(),
+         ThermalName().UTF8String, FootprintMiB(), st.metalBytes / 1048576.0,
+         tickFrames > _perfGameFrames ? (ticks - _perfTicks) / 3600.0 / secs : 0.0);
+  {  // frame pacing: how evenly frames came on screen (Frame Buffer, Hold frames when late)
+    const gpu::MetalPresentStats& p = _perfWork;
+    uint64_t even = st.paceEven - p.paceEven, longer = st.paceLonger - p.paceLonger;
+    uint64_t shorter = st.paceShorter - p.paceShorter, shown = even + longer + shorter;
+    uint64_t lf = st.latencyFrames - p.latencyFrames;
+    PSSettings* set = PSSettings.shared;
+    PS_LOG("perf", "pacing (frame buffer %s, triple %s, hold %s): %.1f%% of %llu frames even, %llu longer, %llu shorter; "
+           "%llu held for the next slot, %llu shown late, %llu slots dropped; handed over to on screen %.1f ms; "
+           "controller read to on screen %.1f ms",
+           set.frameBuffer ? "on" : "off", set.frameBuffer && set.tripleBuffer ? "on" : "off",
+           set.holdLateFrames ? "on" : "off", shown ? 100.0 * even / shown : 0.0, (unsigned long long)shown,
+           (unsigned long long)longer, (unsigned long long)shorter, (unsigned long long)(st.paceHeld - p.paceHeld),
+           (unsigned long long)(st.paceLate - p.paceLate), (unsigned long long)(st.paceEarly - p.paceEarly),
+           lf ? (st.latencyUs - p.latencyUs) / 1000.0 / lf : 0.0,
+           st.inputFrames > p.inputFrames ? (st.inputUs - p.inputUs) / 1000.0 / (st.inputFrames - p.inputFrames) : 0.0);
+  }
+  if (frames) {  // what each frame took on the GPU thread, to see what grows when the frame rate drops
+    const gpu::MetalPresentStats& p = _perfWork;
+    double n = double(frames);
+    PS_LOG("perf", "gpu work a frame: %.0f draws (%.0f indexed; %.1f index buffers converted, %.0f KiB), %.1f passes, %.1f resolves (%.1f handed over, not copied), clears %.1f on load %.1f drawn %.1f in a pass of their own, depth kept for %.1f draws and %.1f not stored, %.1f command buffers (%.1f syncs: "
+           "%.1f texture, %.2f upload arena), %.1f fences without a wait (%.1f held to their pass's end), %.1f texture uploads (%.0f KiB); present %.2f ms (%.2f beside the frame's own work); "
+           "GPU clock probe %.3f ms (%llu); %.0f constant uploads (%.0f KiB), texture slots %.0f cached / %.0f looked up, "
+           "%.0f binds skipped, %.0f already-bound cache hits/frame; %.2f crop blits avoided/frame; "
+           "%.0f memory hashes (%.1f MiB); %.0f state calls skipped; write watch: %.0f hashes "
+           "skipped, %.1f write faults, %.1f file reads, %.1f pages protected (%llu read-only now)",
+           (st.draws - p.draws) / n, (st.indexedDraws - p.indexedDraws) / n, (st.indexConverts - p.indexConverts) / n,
+           (st.indexBytes - p.indexBytes) / n / 1024.0, (st.passes - p.passes) / n, (st.resolves - p.resolves) / n,
+           (st.handedOver - p.handedOver) / n,
+           (st.clearsLoaded - p.clearsLoaded) / n, (st.clearsDrawn - p.clearsDrawn) / n, (st.clearPasses - p.clearPasses) / n,
+           (st.depthKept - p.depthKept) / n, (st.depthUnstored - p.depthUnstored) / n,
+           (st.commits - p.commits) / n, (st.syncs - p.syncs) / n, (st.texSyncs - p.texSyncs) / n,
+           (st.uploadSyncs - p.uploadSyncs) / n, (st.signals - p.signals) / n, (st.heldSignals - p.heldSignals) / n, (st.texUploads - p.texUploads) / n,
+           (st.texUploadBytes - p.texUploadBytes) / n / 1024.0, (st.presentUs - p.presentUs) / n / 1000.0,
+           (st.presentBesideUs - p.presentBesideUs) / n / 1000.0,
+           st.probes > p.probes ? (st.probeNs - p.probeNs) / 1e6 / double(st.probes - p.probes) : 0.0,
+           (unsigned long long)(st.probes - p.probes), (st.constUploads - p.constUploads) / n,
+           (st.constUploadBytes - p.constUploadBytes) / n / 1024.0,
+           (st.texSlotHits - p.texSlotHits) / n, (st.texSlotLookups - p.texSlotLookups) / n,
+           (st.texBindsSkipped - p.texBindsSkipped) / n, (st.alreadyBoundCacheHits - p.alreadyBoundCacheHits) / n,
+           (st.cropBlitsAvoided - p.cropBlitsAvoided) / n, (st.hashes - p.hashes) / n,
+           (st.hashBytes - p.hashBytes) / n / (1024.0 * 1024.0), (st.stateSkips - p.stateSkips) / n,
+           (st.watchSkips - p.watchSkips) / n, (st.watchFaults - p.watchFaults) / n,
+           (st.watchHostWrites - p.watchHostWrites) / n, (st.watchProtects - p.watchProtects) / n,
+           (unsigned long long)st.watchPages);
+  }
+  uint64_t gameFrames = swaps - _perfSwaps;
+  if (gameFrames) {  // where the GPU thread's time went, per game frame
+    double ph[gpu::kPhaseCount];
+    for (uint32_t i = 0; i < gpu::kPhaseCount; i++) {
+      uint64_t v = gpu::g_phaseNs[i].load();
+      ph[i] = (v - _perfPhase[i]) / 1e6 / double(gameFrames);
+      _perfPhase[i] = v;
+    }
+    using namespace gpu;
+    double work = ph[kPhaseBusy] - ph[kPhasePace] - ph[kPhaseWaitMem];
+    double other = work - ph[kPhaseHooks] - ph[kPhaseDraws] - ph[kPhaseResolves] - ph[kPhaseSignals] - ph[kPhaseSwap];
+    uint64_t mw = gpu::g_memWaits.load(), mwg = gpu::g_memWaitsOnGpu.load();
+    double waits = (mw - _perfMemWaits) / double(gameFrames), waitsGpu = (mwg - _perfMemWaitsOnGpu) / double(gameFrames);
+    _perfMemWaits = mw;
+    _perfMemWaitsOnGpu = mwg;
+    PS_LOG("perf", "gpu thread a frame: %.1f ms working (+ %.1f pacing, %.1f waiting on memory: %.1f waits, "
+           "%.1f of them %.1f ms on the GPU's own fences): draws %.1f "
+           "(shaders %.1f, textures %.1f, constants %.1f, rest %.1f), resolves %.1f, fences %.1f, swap %.1f "
+           "(drawable %.1f), probes %.1f, command parsing %.1f; hashing guest memory %.1f (in textures and resolves)",
+           work, ph[kPhasePace], ph[kPhaseWaitMem], waits, waitsGpu, ph[kPhaseWaitGpu], ph[kPhaseDraws], ph[kPhaseShaders], ph[kPhaseTextures],
+           ph[kPhaseConstants], ph[kPhaseDraws] - ph[kPhaseShaders] - ph[kPhaseTextures] - ph[kPhaseConstants],
+           ph[kPhaseResolves], ph[kPhaseSignals], ph[kPhaseSwap], ph[kPhaseDrawable], ph[kPhaseHooks], other, ph[kPhaseHash]);
+  }
+  for (const std::string& w : rt::GpuWaitReport(gameFrames)) PS_LOG("perf", "gpu waits on %s", w.c_str());
+  PS_LOG("perf", "guest waits: %s", rt::ObjectWaitReport(secs).c_str());
+  PS_LOG("perf", "device: %s", DeviceConditions(_link).c_str());
+  _perfWork = st;
+  _perfTicks = ticks;
+  _perfGameFrames = tickFrames;
+  _perfT = now;
+  _perfCpu = cpu;
+  _perfSwaps = swaps;
+  _perfFrames = st.frames;
+  _perfBusyUs = st.gpuBusyUs;
+  _perfWaitUs = st.gpuWaitUs;
+}
+
+- (void)quit {
+  if (_quitting) return;
+  [self resumeGame];  // (a paused game stops too, but audio and clocks are put back first)
+  _quitting = YES;
+  [_keyboard close];
+  [_link invalidate];
+  _link = nil;
+  [_overlay stop];
+  _menu.available = NO;
+  for (GCController* c in GCController.controllers) UnwatchController(c);
+  rt::InputSetRumbleSink(nullptr);
+  StopRumble();
+  [self stopGyro];
+  [self hideQuitNotice];
+  [_toasts removeFromSuperview];
+  _toasts = nil;
+  [_heatWarning removeFromSuperview];
+  _heatWarning = nil;
+  _quitHint = nil;
+  [_quitAsk removeFromSuperview];
+  _quitAsk = nil;
+  for (id o in _observers) [NSNotificationCenter.defaultCenter removeObserver:o];
+  [_observers removeAllObjects];
+  UIApplication.sharedApplication.idleTimerDisabled = NO;
+  int64_t secs = (int64_t)-[_start timeIntervalSinceNow];
+  ps::AppendPlaySession(_profile, (int64_t)_start.timeIntervalSince1970, secs);
+  PS_LOG("game", "session end after %llds", (long long)secs);
+  _status.text = @"Quitting…";
+  _status.hidden = NO;
+  _metal.hidden = YES;
+  // After the boot on the same queue: stop the game, then release the renderer.
+  dispatch_async(_queue, ^{
+    if (self->_running) {
+      PSAudioStop();
+      gpu::Renderer* r = self->_renderer;
+      rt::Shutdown([r] {
+        rt::GpuSetRenderer(nullptr);
+        if (r) r->WaitIdle();  // no GPU work may read guest memory once it is released
+        delete r;
+      });
+      self->_renderer = nullptr;
+      self->_running = NO;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+      UIViewController* root = self.view.window.rootViewController;
+      [self dismissViewControllerAnimated:YES
+                               completion:^{  // (the launcher's own edges and home indicator again)
+                                 [root setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+                                 [root setNeedsUpdateOfHomeIndicatorAutoHidden];
+                               }];
+    });
+  });
+}
+@end
