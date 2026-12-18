@@ -6,14 +6,14 @@ copy of it, so it needs the game's disc image and Title Update 2 as well as the 
 
 ## 1. Install the tools
 
-| Tool | Notes |
-| --- | --- |
-| Windows 10 or 11, x64 | |
-| [Python](https://www.python.org/) 3.10 or newer | then `pip install pillow pyyaml` |
-| [LLVM](https://github.com/llvm/llvm-project/releases) | clang and lld; tested with 23.1 |
+| Tool                                                                                 | Notes                                                                                                                               |
+| ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
+| Windows 10 or 11, x64                                                                |                                                                                                                                     |
+| [Python](https://www.python.org/) 3.10 or newer                                      | then `pip install pillow pyyaml`                                                                                                    |
+| [LLVM](https://github.com/llvm/llvm-project/releases)                                | clang and lld; tested with 23.1                                                                                                     |
 | [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/) 2026 (18) | the "Desktop development with C++" workload, with CMake. It builds XenonRecomp and the two small tools that read the game's program |
-| [Git for Windows](https://git-scm.com/) | `git` on PATH; its `bash.exe` runs FFmpeg's configure |
-| [7-Zip](https://www.7-zip.org/) | opens the HD Liveries download if it's a .rar or .7z |
+| [Git for Windows](https://git-scm.com/)                                              | `git` on PATH; its `bash.exe` runs FFmpeg's configure                                                                               |
+| [7-Zip](https://www.7-zip.org/)                                                      | opens the HD Liveries download if it's a .rar or .7z                                                                                |
 
 ## 2. Get the toolchains
 
@@ -115,42 +115,3 @@ The steps, in order:
 The IPA is unsigned. Sign and install it with your sideloading tool of choice. Then put the
 disc image (and DLC, if you have any) in the app's folder in the Files app: see the
 [README](../README.md).
-
-## Building with GitHub Actions
-
-`.github/workflows/build-ipa.yml` builds the IPA and makes a draft release of it. GitHub's
-own machines can't build it: they don't have the game, the iOS SDK or your toolchains.
-So the workflow runs on a **self-hosted runner**, GitHub's runner program on your own
-Windows PC, where `toolchain.yml` points to all of those.
-
-### Setting up the runner
-
-1. On GitHub, in the repo: **Settings → Actions → Runners → New self-hosted runner**,
-   Windows, x64. Follow its commands to download and configure the runner, in a folder of
-   its own (for example `C:\actions-runner`). Keep the default labels (`self-hosted`,
-   `Windows`, `X64`).
-2. Run it as yourself, so that it finds your Python, Git and the rest on PATH: start
-   `run.cmd` when you want builds to run. As a service it runs under another account,
-   unless you give it yours.
-3. Because the repo is public: under **Settings → Actions → General**, set "Fork pull request
-   workflows from outside collaborators" to **Require approval for all outside
-   collaborators**. The workflow only starts by hand and only people with write access can
-   start it, but this keeps other workflows that someone adds in a pull request off your PC.
-
-The runner keeps its checkout, `out/` included, between runs, so later builds only redo what
-changed.
-
-### Making a release
-
-1. Set the new version in `version.yml`, commit and push.
-2. Start the workflow: **Actions → build-ipa → Run workflow** on GitHub, or in VS Code's
-   GitHub Actions extension, **Run workflow** on `build-ipa`. It asks for the path of
-   `toolchain.yml` on the runner's machine, for example
-   `C:\Users\you\Projects\prostreet-ios\toolchain.yml`. The build runs in the runner's own
-   checkout, but the paths in the file are relative to the file, so the one in your project
-   folder works as it is.
-3. The workflow stops at once if that version already has a release or tag. Otherwise it
-   builds the IPA and makes a **draft** release: tag and title are the version (no `v`),
-   the notes are empty and `ProStreet-<version>.ipa` is attached.
-4. On GitHub, under **Releases**, edit the draft: write the notes and publish it. The tag is
-   made then, on the commit that was built.
