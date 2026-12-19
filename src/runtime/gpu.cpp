@@ -53,7 +53,7 @@ std::atomic<uint64_t> g_swaps{0};
 std::atomic<uint32_t> g_swapInterval{2};
 // The Frame Rate setting: frames a second the swaps are paced to. 30 and 60
 // go by the guest's vblanks (2 or 1 each frame, as the console's 30 fps did),
-// 40 and 120 by the clock. The game's speed doesn't depend on it: it turns
+// 48 and 120 by the clock. The game's speed doesn't depend on it: it turns
 // each frame's real duration into game time (game_speed.cpp).
 std::atomic<uint32_t> g_fps{30};
 // Input lag: when the game last read a controller (steady_clock ns), and that
@@ -1329,7 +1329,7 @@ void CommandThread() {
     }
     lastWork = std::chrono::steady_clock::now();
     wasEmpty = false;
-    // At 30, 40 and 60 fps the efficiency cores do this thread's work (~4.5 ms
+    // At 30, 48 and 60 fps the efficiency cores do this thread's work (~4.5 ms
     // of a 25 ms frame on a performance core, ~2.5-3 times that there: it fits a
     // 16.7 ms frame too, for much less power); at 120 it keeps the scheduling it
     // started with. (60 fps on them is the user's choice, to try on the device.)
@@ -1368,7 +1368,7 @@ double SteadySeconds(std::chrono::steady_clock::time_point t) {
 }
 
 // Nudges a tick time toward the nearest screen refresh, by at most 0.5 ms a
-// tick: the guest's 60 Hz (and the 40/120 fps slots) settle onto the screen's
+// tick: the guest's 60 Hz (and the 48/120 fps slots) settle onto the screen's
 // refreshes within a few frames and stay there, without a jump.
 std::chrono::steady_clock::time_point InStepWithDisplay(std::chrono::steady_clock::time_point t) {
   double vs = g_dispVsync.load(), r = g_dispRefresh.load();
@@ -1501,7 +1501,7 @@ void GpuSetFrameHook(GpuFrameHook hook) { g_frameHook = std::move(hook); }
 void GpuSetRenderer(gpu::Renderer* r) { g_renderer = r; }
 void GpuSetSwapInterval(uint32_t vblanks) { g_swapInterval = vblanks; }
 void GpuSetFrameRate(uint32_t fps) {
-  fps = fps == 40 || fps == 60 || fps == 120 ? fps : 30;
+  fps = fps == 48 || fps == 60 || fps == 120 ? fps : 30;
   if (g_fps.exchange(fps) != fps) PS_LOG("gpu", "frame rate: %u fps", fps);
 }
 uint32_t GpuFrameRate() { return g_fps; }

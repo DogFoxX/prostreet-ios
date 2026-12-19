@@ -1385,9 +1385,9 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
   } else if ([_page isEqualToString:@"fps"]) {
     back(@"Frame Rate", @"graphics");
     BOOL hz120 = PSSettings.screenIs120Hz;
-    for (NSNumber* n in @[ @30, @40, @60, @120 ])
+    for (NSNumber* n in @[ @30, @48, @60, @120 ])
       [self row:n.stringValue detail:nil checked:st.frameRate == n.integerValue checkSlot:YES chevron:nil
-          enabled:hz120 || (n.intValue != 40 && n.intValue != 120) bold:NO action:^{
+          enabled:hz120 || (n.intValue != 48 && n.intValue != 120) bold:NO action:^{
             st.frameRate = n.integerValue;
             [st save];
             apply(@"fps");
@@ -1618,8 +1618,8 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
   uint64_t _shownFrames;
   uint64_t _sessionFrames0;  // the renderer's frame count when this session started (it counts across sessions)
   CADisplayLink* _link;
-  BOOL _matchedRefresh;  // Match Screen Refresh Rate applies (30 or 40 fps)
-  int _matchStep;        // at 40 fps, what is asked for: 0: 40 Hz, 1: 80 Hz, 2: neither came out even, as without it
+  BOOL _matchedRefresh;  // Match Screen Refresh Rate applies (30 or 48 fps)
+  int _matchStep;        // at 48 fps: 0 watching whether 48 Hz is given, 1 told (even or not), and watched no more
   int _matchTicks, _matchUnevenWindows;
   CFTimeInterval _matchStart;
   uint64_t _matchEven, _matchUneven;
@@ -2288,11 +2288,12 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
 }
 
 // The Frame Rate setting: the game's swaps are paced to it, and the screen
-// refreshes at a rate it divides (40 and 120 fps: 120 Hz).
+// refreshes at a rate it divides (120 fps: 120 Hz; 48 fps: 48 Hz, with Match
+// Screen Refresh Rate).
 - (void)applyFrameRate {
   if (!_link || _quitting) return;
   NSInteger fps = PSSettings.shared.frameRate;
-  if (!PSSettings.screenIs120Hz && (fps == 40 || fps == 120)) fps = 60;
+  if (!PSSettings.screenIs120Hz && (fps == 48 || fps == 120)) fps = 60;
   BOOL limited = fps > 30 && NSProcessInfo.processInfo.thermalState >= NSProcessInfoThermalStateSerious;
   if (limited) fps = 30;
   if (limited != _thermalCapActive) {
@@ -2303,23 +2304,24 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
   }
   rt::GpuSetFrameRate(uint32_t(fps));
   // Match Screen Refresh Rate: iOS may run the screen as slowly as is asked for
-  // here, but picks the rate itself. Asked for exactly 40 Hz (b21) it showed the
-  // frames on a 60 Hz beat, 33 and 17 ms by turns. So at 40 fps the frames are
-  // watched, and another rate asked for if they don't come evenly (judgeMatch).
-  _matchedRefresh = PSSettings.shared.matchRefresh && PSSettings.screenIs120Hz && (fps == 30 || fps == 40);
+  // here, but picks the rate itself, from 240 divided by a whole number (seen:
+  // 120, 80, 60, 48, 30). It never gave 40 (b21 to 0.1.1, asked three ways: it
+  // ran at 60, 33 and 17 ms frames by turns), so the 40 fps limit became 48
+  // (0.1.2). Whether 48 Hz is given is watched and logged (judgeMatch).
+  _matchedRefresh = PSSettings.shared.matchRefresh && PSSettings.screenIs120Hz && (fps == 30 || fps == 48);
   _matchStart = 0;
   if (_matchedRefresh && fps == 30) _link.preferredFrameRateRange = CAFrameRateRangeMake(30, 30, 30);
-  else if (_matchedRefresh && _matchStep == 0) _link.preferredFrameRateRange = CAFrameRateRangeMake(40, 120, 40);
-  else if (_matchedRefresh && _matchStep == 1) _link.preferredFrameRateRange = CAFrameRateRangeMake(80, 80, 80);
-  else if (fps == 40 || fps == 120) _link.preferredFrameRateRange = CAFrameRateRangeMake(80, 120, 120);
+  else if (_matchedRefresh) _link.preferredFrameRateRange = CAFrameRateRangeMake(48, 48, 48);
+  else if (fps == 48 || fps == 120) _link.preferredFrameRateRange = CAFrameRateRangeMake(80, 120, 120);
   else if (fps == 60) _link.preferredFrameRateRange = CAFrameRateRangeMake(60, 60, 60);
   else _link.preferredFrameRateRange = CAFrameRateRangeMake(30, 60, 60);
 }
 
-// Match Screen Refresh Rate at 40 fps: whether the frames come evenly, in windows
-// of 4 s. Two in a row with most of them uneven: the next rate is asked for.
+// Match Screen Refresh Rate at 48 fps: whether the frames come evenly, in windows
+// of 4 s, logged once (two in a row the same). No other rate shows 48 fps evenly
+// (60, 80 and 120 Hz don't divide by it), so 48 Hz stays asked for either way.
 - (void)judgeMatch:(const gpu::MetalPresentStats&)st at:(CFTimeInterval)now {
-  if (!_matchedRefresh || _matchStep >= 2 || _paused || rt::GpuFrameRate() != 40) {
+  if (!_matchedRefresh || _matchStep >= 1 || _paused || rt::GpuFrameRate() != 48) {
     _matchStart = 0;
     return;
   }
@@ -2332,16 +2334,13 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
   const double hz = secs > 0 ? _matchTicks / secs : 0;
   _matchStart = now, _matchTicks = 0, _matchEven = even, _matchUneven = uneven;
   if (!whole) return;
-  if (e >= u) {
-    _matchUnevenWindows = 0;
-    return;
-  }
-  if (++_matchUnevenWindows < 2) return;
-  _matchUnevenWindows = 0;
-  PS_LOG("perf", "screen rate: asked for %d Hz, the display link ran at %.0f Hz and %.0f%% of frames were even; now asking for %s",
-         _matchStep ? 80 : 40, hz, 100.0 * e / (e + u), _matchStep ? "80-120 Hz" : "80 Hz");
-  _matchStep++;
-  [self applyFrameRate];
+  // (_matchUnevenWindows: +n for n even windows in a row, -n uneven)
+  const bool isEven = e >= u;
+  _matchUnevenWindows = isEven ? std::max(_matchUnevenWindows, 0) + 1 : std::min(_matchUnevenWindows, 0) - 1;
+  if (std::abs(_matchUnevenWindows) < 2) return;
+  PS_LOG("perf", "screen rate: asked for 48 Hz, the display link ran at %.0f Hz and %.0f%% of frames were even%s", hz,
+         100.0 * e / (e + u), isEven ? "" : ": iOS doesn't give 48 Hz here");
+  _matchStep = 1;
 }
 
 // The in-game menu changed a setting: it takes effect from the next frame.

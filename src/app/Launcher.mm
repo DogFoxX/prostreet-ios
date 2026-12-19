@@ -1051,16 +1051,16 @@ static NSString* PSCash(int64_t cash) {
   }
 
   s = [self card:@"Frame Rate" in:page];
-  {  // Frame Rate: 30 (default) to 120; 40 and 120 need a 120 Hz screen to be paced evenly
+  {  // Frame Rate: 30 (default) to 120; 48 and 120 need a 120 Hz screen to be paced evenly
     BOOL hz120 = PSSettings.screenIs120Hz;
     UIStackView* fr = [UIStackView new];
     fr.axis = UILayoutConstraintAxisVertical;
     fr.spacing = 4;
     [fr addArrangedSubview:[self dropdown:@"Frame Rate Limit"
-                                   values:@[ @"30", @"40", @"60", @"120" ]
-                                    names:@[ @"30", @"40", @"60", @"120" ]
+                                   values:@[ @"30", @"48", @"60", @"120" ]
+                                    names:@[ @"30", @"48", @"60", @"120" ]
                                  selected:[NSString stringWithFormat:@"%ld", (long)st.frameRate]
-                                  enabled:^BOOL(NSString* v) { return hz120 || (v.intValue != 40 && v.intValue != 120); }
+                                  enabled:^BOOL(NSString* v) { return hz120 || (v.intValue != 48 && v.intValue != 120); }
                                    onPick:^(NSString* v) {
                                      st.frameRate = v.integerValue;
                                      [st save];

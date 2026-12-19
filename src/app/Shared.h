@@ -116,10 +116,10 @@ NSString* PSPlayTime(int64_t seconds);
 @property(nonatomic) NSInteger shadowQuality;
 // aspectRatio: "game" (16:9, bars at the sides) | "fill" (the screen's own shape).
 @property(nonatomic, copy) NSString* aspectRatio;
-// Frame Rate: 30 (the console's), 40, 60 or 120 frames a second.
+// Frame Rate: 30 (the console's), 48, 60 or 120 frames a second (48 was 40 before 0.1.2).
 @property(nonatomic) BOOL motionBlur;
 @property(nonatomic) NSInteger frameRate;
-// The screen refreshes at 40 or 30 Hz when the game runs at 40 or 30 fps (120 Hz screens).
+// The screen refreshes at 48 or 30 Hz when the game runs at 48 or 30 fps (120 Hz screens).
 @property(nonatomic) BOOL matchRefresh;
 // Frame pacing (src/gpu/frame_pacer.h); tripleBuffer only counts with frameBuffer on.
 @property(nonatomic) BOOL frameBuffer;
