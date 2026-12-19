@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <deque>
@@ -36,6 +37,7 @@
 #include "../frame_pacer.h"
 #include "../gpu.h"
 #include "../index_convert.h"
+#include "../mip_tail.h"
 #include "../msl.h"
 #include "../texture.h"
 
@@ -52,6 +54,7 @@ const char* kAaNames[] = {"Off", "MSAA 2x (Game)", "FXAA", "SMAA", "Bilinear", "
 std::atomic<int32_t> g_liveAa{-1};
 std::atomic<uint32_t> g_liveAniso{0}, g_livePacing{0};  // (pacing: 8 | buffer | triple << 1 | hold << 2)
 std::atomic<uint64_t> g_liveUpscaling{0};  // (the resolution scale's bits | MetalFX << 32 | 1 << 33)
+std::atomic<uint32_t> g_liveMips{0};  // (Extended Mipmaps: 1 off, 2 on)
 struct PaceCounters {
   std::atomic<uint64_t> even{0}, longer{0}, shorter{0}, held{0}, late{0}, early{0}, latencyUs{0}, latencyFrames{0};
   std::atomic<uint64_t> inputUs{0}, inputFrames{0};
@@ -208,6 +211,29 @@ MTLPixelFormat TextureFormat(const TextureFetch& f, bool bc) {
     case 38: return MTLPixelFormatRGBA32Float;
     default: return MTLPixelFormatInvalid;
   }
+}
+
+// Extended Mipmaps: the formats mip_tail.h can make levels in. (Signed and
+// wider ones keep the game's levels only.)
+bool TailFormatOf(MTLPixelFormat pf, gpu::TailFormat& t) {
+  switch (pf) {
+    case MTLPixelFormatBC1_RGBA: case MTLPixelFormatBC1_RGBA_sRGB: t = gpu::TailFormat::kBc1; return true;
+    case MTLPixelFormatBC2_RGBA: case MTLPixelFormatBC2_RGBA_sRGB: t = gpu::TailFormat::kBc2; return true;
+    case MTLPixelFormatBC3_RGBA: case MTLPixelFormatBC3_RGBA_sRGB: t = gpu::TailFormat::kBc3; return true;
+    case MTLPixelFormatBC4_RUnorm: t = gpu::TailFormat::kBc4; return true;
+    case MTLPixelFormatBC5_RGUnorm: t = gpu::TailFormat::kBc5; return true;
+    case MTLPixelFormatR8Unorm: t = gpu::TailFormat::kU8x1; return true;
+    case MTLPixelFormatRG8Unorm: t = gpu::TailFormat::kU8x2; return true;
+    case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB: t = gpu::TailFormat::kU8x4; return true;
+    default: return false;
+  }
+}
+
+// Levels of a full chain, down to 1x1.
+uint32_t FullMipLevels(uint32_t w, uint32_t h) {
+  uint32_t n = 1;
+  for (uint32_t s = std::max(w, h); s > 1; s >>= 1) n++;
+  return n;
 }
 
 MTLTextureSwizzleChannels Swizzle(uint32_t swz) {
@@ -828,7 +854,7 @@ class MetalRenderer final : public Renderer {
       : mem_(mem), layer_(layer), scale_(o.resolutionScale > 0 ? o.resolutionScale : 1.f),
         widthFactor_(std::clamp(o.widthFactor, 1.f, 2.f)), scaleX_(scale_ * widthFactor_), fx_(o.metalFx),
         outScale_(o.outputScale), outScaleX_(outScale_ * widthFactor_), aa_(UsedAa(o.aa)),
-        aniso_(std::clamp(o.anisotropy, 1u, 16u)) {
+        aniso_(std::clamp(o.anisotropy, 1u, 16u)), extendMips_(o.extendMipmaps) {
     dev_ = layer.device ?: MTLCreateSystemDefaultDevice();
     layer_.device = dev_;
     layer_.pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -840,6 +866,8 @@ class MetalRenderer final : public Renderer {
     queue_ = [dev_ newCommandQueue];
     g_fxFailed = false;
     g_liveUpscaling = 0;
+    g_liveMips = 0;
+    PS_LOG("metal", "extended mipmaps %s", extendMips_ ? "on" : "off");
     bc_ = NO;
     if (@available(iOS 16.4, *)) bc_ = dev_.supportsBCTextureCompression;
     NSUInteger maxBuf = dev_.maxBufferLength;
@@ -1214,6 +1242,17 @@ class MetalRenderer final : public Renderer {
       samplers_.clear();
       texGen_++;  // (slots look their samplers up again)
       PS_LOG("metal", "anisotropic filtering now %ux (in game)", aniso_);
+    }
+    if (const uint32_t mips = g_liveMips.exchange(0); mips && (mips == 2) != extendMips_) {
+      extendMips_ = mips == 2;
+      samplers_.clear();
+      for (auto& [key, e] : textures_) {  // (each uploaded again at its next use, with or without the levels)
+        e.contentHash = 0;
+        e.checkedFrame = ~0ull;
+        e.watchSeq = 0;
+      }
+      texGen_++;
+      PS_LOG("metal", "extended mipmaps now %s (in game)", extendMips_ ? "on" : "off");
     }
     uint32_t pc = g_livePacing.exchange(0);
     if (pc) {
@@ -1817,12 +1856,20 @@ class MetalRenderer final : public Renderer {
       for (size_t i = 0; i < size_t(w) * hgt * 4; i++) o[i] = FloatToHalf(dt.rgba[i]);
       rowBytes = w * 8;
     }
-    if (!e.tex || e.tex.pixelFormat != pf || e.tex.width != w || e.tex.height != hgt || e.tex.mipmapLevelCount != levels) {
+    // Extended Mipmaps: a texture the game gave mips gets them down to 1x1.
+    // Not past a last level of 256 (1-2 ms to make; 1024: ~40, a stall; of a
+    // race's 447 textures, 4 end above 256).
+    gpu::TailFormat tailFormat{};
+    const bool extend = extendMips_ && levels > 1 && TailFormatOf(pf, tailFormat) &&
+                        std::max(w, hgt) >> (levels - 1) <= 256;
+    const uint32_t allLevels = extend ? FullMipLevels(w, hgt) : levels;
+    if (!e.tex || e.tex.pixelFormat != pf || e.tex.width != w || e.tex.height != hgt ||
+        e.tex.mipmapLevelCount != allLevels) {
       MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf
                                                                                    width:w
                                                                                   height:hgt
                                                                                mipmapped:NO];
-      d.mipmapLevelCount = levels;
+      d.mipmapLevelCount = allLevels;
       d.usage = MTLTextureUsageShaderRead;
       d.storageMode = MTLStorageModeShared;
       d.swizzle = Swizzle(f.swizzle());
@@ -1838,6 +1885,7 @@ class MetalRenderer final : public Renderer {
     g_work.texUploads++;
     g_work.texUploadBytes += data.size();
     // The game's own mip levels, from where the console keeps them.
+    uint32_t gameLevels = 1;
     for (uint32_t level = 1; level < levels; level++) {
       uint32_t bw, bh, bpb;
       if (!UntileTextureLevel(mem_, f, level, data, bw, bh, bpb)) break;
@@ -1846,6 +1894,25 @@ class MetalRenderer final : public Renderer {
                  withBytes:data.data()
                bytesPerRow:bw * bpb];
       g_work.texUploadBytes += data.size();
+      gameLevels = level + 1;
+    }
+    // Then the ones it leaves out, from its last (`data` holds it).
+    if (allLevels > levels && gameLevels == levels) {
+      const uint32_t lw = std::max(w >> (levels - 1), 1u), lh = std::max(hgt >> (levels - 1), 1u);
+      std::vector<gpu::TailLevel> tail;
+      gpu::MakeMipTail(tailFormat, lw, lh, data.data(), tail);
+      for (uint32_t i = 0; i < tail.size() && levels + i < allLevels; i++) {
+        const gpu::TailLevel& t = tail[i];
+        [e.tex replaceRegion:MTLRegionMake2D(0, 0, t.width, t.height)
+                 mipmapLevel:levels + i
+                   withBytes:t.data.data()
+                 bytesPerRow:t.rowBytes];
+        g_work.texUploadBytes += t.data.size();
+      }
+      static int logged = 0;
+      if (logged++ < 8)
+        PS_LOG("metal", "extended mipmaps: %08X %ux%u fmt %u, the game's %u levels to %ux%u, %u made", f.base(), w, hgt,
+               f.format(), levels, lw, lh, allLevels - levels);
     }
     return e.tex;
   }
@@ -2044,6 +2111,9 @@ class MetalRenderer final : public Renderer {
     d.mipFilter = mf == 0 ? MTLSamplerMipFilterNearest : mf == 2 ? MTLSamplerMipFilterNotMipmapped : MTLSamplerMipFilterLinear;
     d.lodMinClamp = float(f.mipMinLevel());
     d.lodMaxClamp = float(std::max(f.mipMinLevel(), f.mipMaxLevel()));
+    // Extended Mipmaps: past the game's last level, to the texture's last (only
+    // where the game uses mips: a texture with one level has no others).
+    if (extendMips_ && f.mipMaxLevel() > 0) d.lodMaxClamp = FLT_MAX;
     // The setting's anisotropy where the game filters linearly (point-sampled
     // textures, such as lookups and the HUD's, stay exact).
     if (f.minFilter() == 1) d.maxAnisotropy = aniso_;
@@ -3142,6 +3212,7 @@ class MetalRenderer final : public Renderer {
   uint64_t scalerKey_ = 0;       // the sizes and format scaler_ was made for
   AntiAliasing aa_ = AntiAliasing::kOff;
   uint32_t aniso_ = 1;  // samplers' maximum anisotropy (1: off)
+  bool extendMips_ = false;  // Extended Mipmaps (MetalOptions::extendMipmaps)
   bool ms2_ = true, ms4_ = true;  // the device multisamples at 2x / 4x
   id<MTLTexture> post_[5];  // (unused), edges, weights, result, alternate TAA result
   id<MTLTexture> taaHistory_ = nil;
@@ -3499,6 +3570,7 @@ void SetLiveUpscaling(bool metalFx, float resolutionScale) {
   g_liveUpscaling = uint64_t(bits) | (metalFx ? 1ull << 32 : 0) | (1ull << 33);
 }
 void SetLiveAnisotropy(uint32_t anisotropy) { g_liveAniso = std::max(1u, anisotropy); }
+void SetLiveMipmaps(bool extend) { g_liveMips = extend ? 2 : 1; }
 void SetLivePacing(bool frameBuffer, bool tripleBuffer, bool holdLate) {
   g_livePacing = 8 | (frameBuffer ? 1 : 0) | (tripleBuffer ? 2 : 0) | (holdLate ? 4 : 0);
 }

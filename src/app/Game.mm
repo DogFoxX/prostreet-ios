@@ -1261,6 +1261,13 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
         chevron:@"chevron.right" enabled:YES bold:NO action:^{ [weak go:@"aa"]; }];
     [self row:@"Anisotropic Filtering" detail:[PSSettings anisotropicFilteringName:st.anisotropicFiltering] checked:NO
         checkSlot:YES chevron:@"chevron.right" enabled:YES bold:NO action:^{ [weak go:@"aniso"]; }];
+    [self row:@"Extended Mipmaps" detail:nil checked:st.extendMipmaps checkSlot:YES chevron:nil enabled:YES bold:NO
+       action:^{
+         st.extendMipmaps = !st.extendMipmaps;
+         [st save];
+         apply(@"mipmaps");
+         [weak build];
+       }];
     [self row:@"Reflections" detail:Named(kReflectionSizes, st.reflectionScale) checked:NO checkSlot:YES
         chevron:@"chevron.right" enabled:YES bold:NO action:^{ [weak go:@"reflections"]; }];
     [self row:@"Shadows" detail:Named(kShadowSizes, st.shadowQuality) checked:NO checkSlot:YES
@@ -2134,6 +2141,7 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
     metal.widthFactor = float(PSSettings.fillWidthFactor);  // (Aspect Ratio "fill": the screen's shape, drawn wider)
     metal.aa = RendererAA(settings.usedAntiAliasing);
     metal.anisotropy = uint32_t(std::max(1, settings.anisotropicFiltering.intValue));  // ("off": 1)
+    metal.extendMipmaps = settings.extendMipmaps;
     metal.frameBuffer = settings.frameBuffer;
     metal.tripleBuffer = settings.frameBuffer && settings.tripleBuffer;
     metal.holdLate = settings.holdLateFrames;
@@ -2362,6 +2370,8 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
     gpu::SetLiveAntiAliasing(RendererAA(st.usedAntiAliasing));
   } else if ([what isEqualToString:@"motionBlur"]) {
     rt::SetMotionBlur(st.motionBlur);
+  } else if ([what isEqualToString:@"mipmaps"]) {
+    gpu::SetLiveMipmaps(st.extendMipmaps);
   } else if ([what isEqualToString:@"reflectionRate"]) {
     rt::SetReflectionRate(uint32_t(st.reflectionUpdateRate));
   } else if ([what isEqualToString:@"reflections"]) {

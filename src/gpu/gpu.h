@@ -191,6 +191,9 @@ struct MetalOptions {
   float outputScale = 1;
   AntiAliasing aa = AntiAliasing::kOff;
   uint32_t anisotropy = 1;  // samplers' maximum anisotropy, 1 (off) to 16, for linear-filtered textures
+  // Extended Mipmaps (Display tab): textures with mip levels get the smaller
+  // ones the game leaves out, down to 1x1, made on the CPU (mip_tail.h).
+  bool extendMipmaps = false;
   // Display tab: Frame Buffer, Triple buffering, Hold frames when late (frame_pacer.h).
   bool frameBuffer = false, tripleBuffer = false, holdLate = false;
 };
@@ -200,6 +203,7 @@ void SetDisplayTiming(double vsync, double refresh);
 // The in-game menu: settings changed while the game runs, from the next frame.
 void SetLiveAntiAliasing(AntiAliasing aa);
 void SetLiveAnisotropy(uint32_t anisotropy);
+void SetLiveMipmaps(bool extend);  // MetalOptions::extendMipmaps (textures are uploaded again)
 void SetLivePacing(bool frameBuffer, bool tripleBuffer, bool holdLate);
 // MetalOptions::metalFx and resolutionScale; what is kept from earlier frames is
 // resized. outputScale stays. (Anti-aliasing, if it changes too, after this.)

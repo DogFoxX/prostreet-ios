@@ -975,6 +975,13 @@ static NSString* PSCash(int64_t cash) {
                                   [st save];
                                 }]];
   [s addArrangedSubview:[self divider]];
+  [s addArrangedSubview:[self toggle:@"Extended Mipmaps"
+                                help:@"Adds the smaller texture sizes the game leaves out, so thin lines far away (fences, "
+                                     @"barriers, road markings) shimmer less. Far-off textures look a little softer than "
+                                     @"on the console."
+                                  on:st.extendMipmaps
+                              action:@selector(mipmapsChanged:)]];
+  [s addArrangedSubview:[self divider]];
   {  // Reflection Quality: a multiple of the game's own cube faces (256x256) and mirror (320x240)
     PSMenuButton* refl = [self dropdown:@"Reflection Quality"
                                  values:@[ @"300", @"200", @"100", @"75", @"50" ]
@@ -1886,6 +1893,10 @@ static UIImage* PSChevron(BOOL open) {
 }
 - (void)motionBlurChanged:(UISwitch*)sw {
   PSSettings.shared.motionBlur = sw.on;
+  [PSSettings.shared save];
+}
+- (void)mipmapsChanged:(UISwitch*)sw {
+  PSSettings.shared.extendMipmaps = sw.on;
   [PSSettings.shared save];
 }
 - (void)upscalingChanged:(UISwitch*)sw {

@@ -305,6 +305,7 @@ NSString* PSPlayTime(int64_t s) {
       s.frameBuffer = [d[@"frameBuffer"] boolValue];
       s.tripleBuffer = [d[@"tripleBuffer"] boolValue];
       if ([d[@"motionBlur"] isKindOfClass:NSNumber.class]) s.motionBlur = [d[@"motionBlur"] boolValue];
+      if ([d[@"extendMipmaps"] isKindOfClass:NSNumber.class]) s.extendMipmaps = [d[@"extendMipmaps"] boolValue];
       s.holdLateFrames = [d[@"holdLateFrames"] boolValue];
       if ([d[@"rumble"] isKindOfClass:NSNumber.class]) s.rumble = [d[@"rumble"] boolValue];
       if ([d[@"rumbleStrength"] isKindOfClass:NSNumber.class])
@@ -352,6 +353,7 @@ NSString* PSPlayTime(int64_t s) {
   self.renderScale = 100;
   self.antiAliasing = @"off";
   self.anisotropicFiltering = @"off";
+  self.extendMipmaps = NO;
   self.upscaling = NO;
   self.upscalingTarget = @"quality";
   self.reflectionScale = 100;
@@ -410,6 +412,7 @@ NSString* PSPlayTime(int64_t s) {
     @"shadowQuality" : @(self.shadowQuality),
     @"aspectRatio" : self.aspectRatio,
     @"motionBlur" : @(self.motionBlur),
+    @"extendMipmaps" : @(self.extendMipmaps),
     @"frameRate" : @(self.frameRate),
     @"matchRefresh" : @(self.matchRefresh),
     @"frameBuffer" : @(self.frameBuffer),

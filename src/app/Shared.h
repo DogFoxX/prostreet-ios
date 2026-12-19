@@ -91,6 +91,9 @@ NSString* PSPlayTime(int64_t seconds);
 @property(nonatomic) NSInteger renderScale;
 @property(nonatomic, copy) NSString* antiAliasing;
 @property(nonatomic, copy) NSString* anisotropicFiltering;
+// Extended Mipmaps: textures get the smaller mip levels the game leaves out
+// (gpu::MetalOptions::extendMipmaps). Off: as the console.
+@property(nonatomic) BOOL extendMipmaps;
 // MetalFX Upscaling: the game is drawn smaller than renderScale by the target's
 // factor (1 to 3) and upscaled to it.
 // Anti-aliasing comes before it; Bilinear and TAA can't be used with it (the
