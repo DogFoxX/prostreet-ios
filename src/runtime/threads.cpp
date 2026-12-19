@@ -337,10 +337,45 @@ void SetHostRealtime(double periodMs, double computeMs) {
 #endif
 }
 
+void SetHostEfficient() {
+#ifdef __APPLE__
+  // Utility QoS: iOS runs it on the efficiency cores, which are nearly idle in a
+  // race, for far less power than the performance cores the game's priority 16
+  // would put it on. The mixer is ~12% of a performance core and works up to 6
+  // audio frames (32 ms) ahead of the driver; "device underruns" in the
+  // [audio] log line would show it falling behind.
+  pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#else
+  SetHostPriority(15);
+#endif
+}
+
+void SetHostEfficientWhile(bool on) {
+#ifdef __APPLE__
+  thread_local bool saved = false;
+  thread_local qos_class_t before = QOS_CLASS_UNSPECIFIED;
+  thread_local int beforeRel = 0;
+  if (!saved) {
+    saved = true;
+    before = qos_class_self();
+    pthread_get_qos_class_np(pthread_self(), &before, &beforeRel);
+  }
+  if (on) pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+  else if (before != QOS_CLASS_UNSPECIFIED) pthread_set_qos_class_self_np(before, beforeRel);
+#else
+  (void)on;
+#endif
+}
+
 void ApplyPriority(GuestThread* t) {
   int p = t->priority.load(std::memory_order_relaxed);
   if (p == t->hostPriority.load(std::memory_order_relaxed)) return;
   t->hostPriority = p;
+  // The game's mixer (priority 16): see SetHostEfficient. Its name is set before its priority.
+  if (p >= 15 && t->name == "RWAudioCore Dac") {
+    SetHostEfficient();
+    return;
+  }
   SetHostPriority(p);
 }
 

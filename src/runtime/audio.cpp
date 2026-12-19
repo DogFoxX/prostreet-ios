@@ -563,7 +563,7 @@ void XmaStep(uint32_t c) {
 
 void XmaThread() {
   AdoptCurrentHostThread("xma decoder");
-  SetHostPriority(15);  // stands in for the XMA hardware
+  SetHostEfficient();  // stands in for the XMA hardware; decodes ahead of the game, so the efficiency cores do
   std::vector<uint32_t> list;
   uint64_t passes = 0, looked = 0;  // since the last [audio] XMA line
   for (;;) {

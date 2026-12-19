@@ -86,6 +86,12 @@ uintptr_t NativeThreadNamed(const std::string& name);
 void ProfileGuestThreads(double seconds);
 // Real-time scheduling for a host thread with a fixed period (the audio driver).
 void SetHostRealtime(double periodMs, double computeMs);
+// The calling thread's work may run on the efficiency cores (iOS: QoS utility; elsewhere as SetHostPriority(15)):
+// the game's mixer and the XMA decoder, which work ahead of the audio driver.
+void SetHostEfficient();
+// The same while `on`; off puts the calling thread back to the scheduling it had at its first call (iOS; elsewhere
+// nothing). For the GPU command thread at 30, 40 and 60 fps.
+void SetHostEfficientWhile(bool on);
 [[noreturn]] void ExitCurrentThread(uint32_t exitCode);
 
 // Runs `fn` on the calling host thread as a guest thread (used for the

@@ -1312,6 +1312,7 @@ void CommandThread() {
   // in play the ring is never that quiet, so frames see no extra delay).
   auto lastWork = std::chrono::steady_clock::now();
   bool wasEmpty = false;
+  uint32_t coresFor = 0;  // the frame rate the thread's cores were last chosen for
   while (g_running) {
     std::unique_lock<std::mutex> l(*g_ringMu);
     uint32_t wptr = g_ringDwords ? Reg(CP_RB_WPTR) % g_ringDwords : 0;
@@ -1328,6 +1329,15 @@ void CommandThread() {
     }
     lastWork = std::chrono::steady_clock::now();
     wasEmpty = false;
+    // At 30, 40 and 60 fps the efficiency cores do this thread's work (~4.5 ms
+    // of a 25 ms frame on a performance core, ~2.5-3 times that there: it fits a
+    // 16.7 ms frame too, for much less power); at 120 it keeps the scheduling it
+    // started with. (60 fps on them is the user's choice, to try on the device.)
+    if (const uint32_t fps = g_fps.load(std::memory_order_relaxed); fps != coresFor) {
+      coresFor = fps;
+      SetHostEfficientWhile(fps <= 60);
+      PS_LOG("gpu", "command thread %s (%u fps)", fps <= 60 ? "on the efficiency cores" : "as it started", fps);
+    }
     static int logged = 0;
     if (g_gpuTrace && logged++ < 20) PS_LOG("gpu", "ring rptr %u -> wptr %u", g_rptr, wptr);
     Reader rd{g_ringBase, g_ringDwords, g_rptr, true};
