@@ -49,19 +49,24 @@ void GamePrint(PPCContext& ctx) {
   uint32_t fmt = ctx.r3.u32;
   ctx.r3.u64 = 0;
   if (!fmt) return;
-  // The first 300 messages, then only errors (a chatty one costs no formatting).
+  // Log Level Normal: only errors; Debug: every message. (A message not logged costs
+  // no formatting.) The desktop host, Debug without traces: the first 300, then errors.
   const char* f = (const char*)rt::Host(fmt);
   bool error = strstr(f, "ERROR") || strstr(f, "rror") || strstr(f, "ASSERT") || strstr(f, "FATAL");
-  uint32_t n = ++g_prints;
-  if (!error && n > 300) {
-    if (n == 301) PS_LOG("game", "print: (from here on only errors)");
-    return;
+  if (!error && !ps::LogTraces()) {
+    if (!ps::LogDebug()) return;
+    uint32_t n = ++g_prints;
+    if (n > 300) {
+      if (n == 301) PS_LOG("game", "print: (from here on only errors)");
+      return;
+    }
   }
   const bool clobbered = strstr(f, "AllocationHeader->Magic is clobbered") != nullptr;
   const uint32_t bad = ctx.r4.u32, before = ctx.r5.u32;
   std::string s = rt::FormatGuestPrintf(ctx, fmt, 4);
   while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
-  PS_LOG("game", "print: %s", s.c_str());
+  if (error) PS_LOG("game", "print: %s", s.c_str());
+  else PS_DEBUG("game", "print: %s", s.c_str());
   if (clobbered) LogHeapNeighbours(bad, before);
 }
 }  // namespace

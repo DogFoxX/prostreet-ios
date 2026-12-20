@@ -29,7 +29,7 @@ constexpr uint32_t kMirrorTexture = 0x82BC3914, kCubeTextureA = 0x82C31F78, kCub
 constexpr uint32_t kCreateTexture = 0x82874630;  // D3DDevice_CreateTexture
 constexpr uint32_t kTextureFormat = 0x18280186;  // (the game's, for all three)
 
-std::atomic<uint32_t> g_rate{30};  // (the in-game menu changes it while the game runs)
+std::atomic<uint32_t> g_rate{30};  // updates a second; 0: every frame (Follow FPS Limit)
 std::atomic<uint32_t> g_want{0};   // a size asked for while the game runs
 std::atomic<bool> g_waiting{false};
 uint32_t g_scale = 100;
@@ -75,6 +75,7 @@ struct RefreshClock {
     const uint64_t elapsed = now - ticks;
     ticks = now;
     frame = currentFrame;
+    if (g_rate.load(std::memory_order_relaxed) == 0) return true;  // (every frame the game draws)
     if (elapsed >= kTicksPerSecond) {
       phase = 0;
       return true;
@@ -97,7 +98,7 @@ void SetViewport(uint32_t slot, uint32_t width, uint32_t height) {
 
 void rt::SetReflectionRate(uint32_t updatesPerSecond) {
   switch (updatesPerSecond) {
-    case 15: case 20: case 25: case 30: case 40: case 60: g_rate = updatesPerSecond; break;
+    case 0: case 15: case 20: case 25: case 30: case 40: case 48: case 60: g_rate = updatesPerSecond; break;
     default: g_rate = 30; break;
   }
 }
@@ -118,7 +119,7 @@ void UseScale(uint32_t scale) {
   g_mirrorHeight = kGameMirrorHeight * g_scale / 100;
   g_cubeMsaa = FitMsaa(g_cubeSide, g_cubeSide);
   g_mirrorMsaa = FitMsaa(g_mirrorWidth, g_mirrorHeight);
-  PS_LOG("rt", "reflections %u%%: cube faces %ux%u at %ux MSAA (%u EDRAM tiles), mirror %ux%u at %ux MSAA (%u tiles); %u/s",
+  PS_LOG("rt", "reflections %u%%: cube faces %ux%u at %ux MSAA (%u EDRAM tiles), mirror %ux%u at %ux MSAA (%u tiles); %u/s (0: every frame)",
          g_scale, g_cubeSide, g_cubeSide, 1u << g_cubeMsaa, PassTiles(g_cubeSide, g_cubeSide, g_cubeMsaa), g_mirrorWidth,
          g_mirrorHeight, 1u << g_mirrorMsaa, PassTiles(g_mirrorWidth, g_mirrorHeight, g_mirrorMsaa), g_rate.load());
   g_cube = {};

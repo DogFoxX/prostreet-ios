@@ -135,6 +135,8 @@ static UIColor* PSOverlayBackground(CGFloat opacity) {
   return [UIColor colorWithRed:0x1e / 255.0 green:0x1e / 255.0 blue:0x1e / 255.0 alpha:opacity];
 }
 static const CGFloat kHeatOpacity = 0.6;     // the temperature warning's background
+// The frame rate in use and what limits it ("48", "30 (Serious Temp.)"), for the in-game menu (applyFrameRate).
+static NSString* g_frameRateShown = @"30";
 static const CGFloat kGearDimmed = 0.4;      // the gear, once the quit hint has gone
 
 static NSString* ThermalName() {
@@ -1253,9 +1255,7 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
     _titleColor = nil;
   } else if ([_page isEqualToString:@"graphics"]) {
     back(@"Graphics", nil);
-    NSString* cap = NSProcessInfo.processInfo.thermalState >= NSProcessInfoThermalStateSerious && st.frameRate > 30
-                        ? @"30 (thermal)" : [NSString stringWithFormat:@"%ld", (long)st.frameRate];
-    [self row:@"Frame Rate" detail:cap checked:NO checkSlot:YES
+    [self row:@"Frame Rate" detail:g_frameRateShown checked:NO checkSlot:YES
         chevron:@"chevron.right" enabled:YES bold:NO action:^{ [weak go:@"fps"]; }];
     [self row:@"Anti-Aliasing" detail:[PSSettings antiAliasingName:st.usedAntiAliasing] checked:NO checkSlot:YES
         chevron:@"chevron.right" enabled:YES bold:NO action:^{ [weak go:@"aa"]; }];
@@ -1290,16 +1290,6 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
             [weak buildSoon];  // (made at the game's next frame)
           }];
     if (rt::ReflectionQualityWaiting()) [self note:@"Not enough memory for it now: it applies the next time the game starts"];
-    [self divider];
-    [self header:@"Update rate"];
-    for (NSNumber* n in @[ @60, @40, @30, @25, @20, @15 ])
-      [self row:[NSString stringWithFormat:@"%@/s", n] detail:nil checked:st.reflectionUpdateRate == n.integerValue
-          checkSlot:YES chevron:nil enabled:YES bold:NO action:^{
-            st.reflectionUpdateRate = n.integerValue;
-            [st save];
-            apply(@"reflectionRate");
-            [weak build];
-          }];
   } else if ([_page isEqualToString:@"shadows"]) {
     back(@"Shadows", @"graphics");
     for (const auto& q : kShadowSizes)
@@ -1641,7 +1631,10 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
   UIView* _quitAsk;   // "Are you sure you want to quit?", from the in-game menu's Quit Game
   UIStackView* _toasts;  // the messages under the gear, top to bottom (quit hint or hold-to-quit)
   UIView* _heatWarning;  // "Temperature Warning" at the bottom, while the device is throttling
-  BOOL _thermalCapActive;
+  NSString* _frameRateNote;   // the frame rate in use and its caps, as last logged (applyFrameRate)
+  NSInteger _heatCap;        // the frame rate the heat holds the game to (0: none lower than the limit)
+  BOOL _driving;             // a race is driven (rt::Driving), as the menus' cap sees it
+  CFTimeInterval _drivingSince;  // when rt::Driving first differed from _driving (0: it doesn't)
   BOOL _heatDismissed;       // the player closed the warning: not again until the device cools down
   UIView* _loadBox;  // "Building/Loading #/# pipelines" (DESIGN.md: Load screen)
   PSKeyboardOverlay* _keyboard;  // a text field over the game's on-screen keyboard
@@ -1930,7 +1923,8 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
   title.font = bold;
   title.textColor = UIColor.whiteColor;
   UILabel* sub = [UILabel new];
-  sub.text = @"Game is throttled to 30FPS. Restoring once thermals improve.";
+  sub.text = _heatCap ? [NSString stringWithFormat:@"Game is throttled to %ldFPS. Restoring once thermals improve.", (long)_heatCap]
+                     : @"The device is hot. Its performance may drop until it cools down.";
   sub.font = font;
   sub.textColor = [UIColor colorWithWhite:1 alpha:0.9];
   UIStackView* text = [[UIStackView alloc] initWithArrangedSubviews:@[ title, sub ]];
@@ -1978,7 +1972,7 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
   _heatWarning = box;
   box.alpha = 0;
   [UIView animateWithDuration:0.2 animations:^{ box.alpha = 1; }];
-  PS_LOG("perf", "heat warning shown (thermal state %s)", ThermalName().UTF8String);
+  PS_INFO("perf", "heat warning shown (thermal state %s)", ThermalName().UTF8String);
 }
 
 - (void)dismissHeatWarning {
@@ -1987,7 +1981,7 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
   _heatWarning = nil;
   _heatDismissed = YES;
   box.userInteractionEnabled = NO;
-  PS_LOG("perf", "heat warning dismissed");
+  PS_INFO("perf", "heat warning dismissed");
   [UIView animateWithDuration:0.2
       animations:^{
         box.alpha = 0;
@@ -2068,16 +2062,24 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
     RefreshPads();
   }]];
   __weak PSGame* weakSelf = self;
-  PS_LOG("perf", "thermal state: %s", ThermalName().UTF8String);
+  PS_INFO("perf", "thermal state: %s", ThermalName().UTF8String);
   UIDevice.currentDevice.batteryMonitoringEnabled = YES;  // (or it reports no level and no charging state)
-  PS_LOG("perf", "device: %s", DeviceConditions(nil).c_str());
+  PS_INFO("perf", "device: %s", DeviceConditions(nil).c_str());
   [_observers addObject:[NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoThermalStateDidChangeNotification
                                                                          object:nil queue:NSOperationQueue.mainQueue
                                                                      usingBlock:^(NSNotification* n) {
-    PS_LOG("perf", "thermal state: %s", ThermalName().UTF8String);
+    PS_INFO("perf", "thermal state: %s", ThermalName().UTF8String);
     [weakSelf applyFrameRate];
     [weakSelf checkHeat];
   }]];
+  // The Performance tab's battery caps (50% and 20%, while not charging).
+  for (NSNotificationName name in @[ UIDeviceBatteryLevelDidChangeNotification, UIDeviceBatteryStateDidChangeNotification ])
+    [_observers addObject:[NSNotificationCenter.defaultCenter addObserverForName:name
+                                                                           object:nil
+                                                                            queue:NSOperationQueue.mainQueue
+                                                                       usingBlock:^(NSNotification* n) {
+      [weakSelf applyFrameRate];
+    }]];
   // Background pause: the app (or its scene) leaves the foreground when the
   // player pulls up to the home screen, switches apps, opens Control Center
   // or takes a call. Both notifications of each kind may arrive: pause and
@@ -2157,7 +2159,8 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
 
     std::string err;
     PSSettings* st = PSSettings.shared;
-    rt::SetReflectionSettings(uint32_t(st.reflectionScale), uint32_t(st.reflectionUpdateRate));
+    rt::SetReflectionSettings(uint32_t(st.reflectionScale), uint32_t(st.performance.reflectionRate));
+    rt::GpuSetEfficientUpTo(uint32_t(st.performance.ecoresUpTo));
     rt::SetShadowQuality(uint32_t(st.shadowQuality));
     rt::SetAppliedTitleUpdateDir(PSStd(PSAppliedTuDir()));
     rt::SetMotionBlur(st.motionBlur);
@@ -2289,17 +2292,39 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
 
 // The Frame Rate setting: the game's swaps are paced to it, and the screen
 // refreshes at a rate it divides (120 fps: 120 Hz; 48 fps: 48 Hz, with Match
-// Screen Refresh Rate).
+// Screen Refresh Rate). The Performance tab's caps (0.1.3) lower it: heat (Fair;
+// Serious and Critical), battery (50% and 20% or less, while not charging) and
+// menus (no race driven). Each holds from its point on: at Serious the Fair cap
+// counts too, at 20% the 50% one. The lowest wins.
 - (void)applyFrameRate {
   if (!_link || _quitting) return;
-  NSInteger fps = PSSettings.shared.frameRate;
-  if (!PSSettings.screenIs120Hz && (fps == 48 || fps == 120)) fps = 60;
-  BOOL limited = fps > 30 && NSProcessInfo.processInfo.thermalState >= NSProcessInfoThermalStateSerious;
-  if (limited) fps = 30;
-  if (limited != _thermalCapActive) {
-    _thermalCapActive = limited;
-    PS_LOG("perf", "thermal FPS cap %s; effective %ld fps (selected %ld)", limited ? "engaged" : "released",
-           (long)fps, (long)PSSettings.shared.frameRate);
+  PSSettings* st = PSSettings.shared;
+  const PSPerformance perf = st.performance;
+  const NSInteger limit = !PSSettings.screenIs120Hz && (st.frameRate == 48 || st.frameRate == 120) ? 60 : st.frameRate;
+  NSInteger fps = limit;
+  NSString* why = nil;
+  auto cap = [&](NSInteger to, NSString* reason) {
+    if (to > 0 && to < fps) fps = to, why = reason;
+  };
+  const NSProcessInfoThermalState heat = NSProcessInfo.processInfo.thermalState;
+  if (heat >= NSProcessInfoThermalStateFair) cap(perf.fairCap, @"Fair Temp.");
+  if (heat >= NSProcessInfoThermalStateSerious) cap(perf.seriousCap, @"Serious Temp.");
+  _heatCap = why ? fps : 0;
+  UIDevice* dev = UIDevice.currentDevice;
+  const float battery = dev.batteryLevel;  // (-1: not known)
+  if (dev.batteryState == UIDeviceBatteryStateUnplugged && battery >= 0) {
+    if (battery <= 0.505f) cap(perf.battery50Cap, @"50% Battery");
+    if (battery <= 0.205f) cap(perf.battery20Cap, @"20% Battery");
+  }
+  if (perf.menus30 && !_driving) cap(30, @"Menus");
+  if (!PSSettings.screenIs120Hz && fps == 48) fps = 30;  // (48 fps needs a 120 Hz screen to be even)
+  if (_heatCap && _heatCap != fps) _heatCap = fps;  // (heat still holds it there, with a lower cap on top)
+  NSString* shown = why ? [NSString stringWithFormat:@"%ld (%@)", (long)fps, why] : [NSString stringWithFormat:@"%ld", (long)fps];
+  if (![shown isEqualToString:_frameRateNote]) {
+    _frameRateNote = shown;
+    g_frameRateShown = shown;
+    PS_INFO("perf", "frame rate: %ld fps (limit %ld%s%s, preset %s)", (long)fps, (long)limit, why ? "; capped by " : "",
+            why ? why.UTF8String : "", st.performancePreset.UTF8String);
     [_menu refreshIfOpen];
   }
   rt::GpuSetFrameRate(uint32_t(fps));
@@ -2371,8 +2396,6 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
     rt::SetMotionBlur(st.motionBlur);
   } else if ([what isEqualToString:@"mipmaps"]) {
     gpu::SetLiveMipmaps(st.extendMipmaps);
-  } else if ([what isEqualToString:@"reflectionRate"]) {
-    rt::SetReflectionRate(uint32_t(st.reflectionUpdateRate));
   } else if ([what isEqualToString:@"reflections"]) {
     rt::ChangeReflectionQuality(uint32_t(st.reflectionScale));  // (at the game's next frame)
   } else if ([what isEqualToString:@"shadows"]) {
@@ -2385,6 +2408,18 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
 }
 
 - (void)tick:(CADisplayLink*)l {
+  // The menus' 30 fps cap: on 1 s after the race stops being driven (a moment between
+  // screens doesn't count), off as soon as it is driven again.
+  if (const BOOL driving = rt::Driving(); driving != _driving) {
+    if (_drivingSince == 0) _drivingSince = l.timestamp;
+    if (driving || l.timestamp - _drivingSince >= 1.0) {
+      _driving = driving;
+      _drivingSince = 0;
+      if (PSSettings.shared.performance.menus30) [self applyFrameRate];
+    }
+  } else {
+    _drivingSince = 0;
+  }
   // The grid frames are timed on is the panel's finest, however rarely this
   // link is called (Match Screen Refresh Rate: each 25 or 33 ms); at 80 Hz it
   // is that rate's own.
@@ -2447,7 +2482,7 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
            (unsigned long long)(st.frames - _sessionFrames0), st.gpuMs);
     rt::DumpThreads();
   }
-  [self logPerf:st swaps:swaps];
+  if (ps::LogDebug()) [self logPerf:st swaps:swaps];  // (Log Level Debug: its figures are gathered only for it)
 }
 
 // Gyro steering (Gyro.h): the phone's steering goes to the game 100 times a second, from a queue of

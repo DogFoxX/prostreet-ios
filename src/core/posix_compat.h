@@ -19,6 +19,7 @@ typedef long long ssize_t;
 #define stat _stat64
 #define fstat _fstat64
 #define strcasecmp _stricmp
+#define strncasecmp _strnicmp
 inline ssize_t pread(int fd, void* buf, size_t n, long long off) {
   HANDLE h = (HANDLE)_get_osfhandle(fd);
   OVERLAPPED ov{};

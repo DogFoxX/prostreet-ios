@@ -56,6 +56,7 @@ std::atomic<uint32_t> g_swapInterval{2};
 // 48 and 120 by the clock. The game's speed doesn't depend on it: it turns
 // each frame's real duration into game time (game_speed.cpp).
 std::atomic<uint32_t> g_fps{30};
+std::atomic<uint32_t> g_efficientUpTo{60};  // GpuSetEfficientUpTo
 // Input lag: when the game last read a controller (steady_clock ns), and that
 // time as it was at each VdSwap (by VdSwap number, which XE_SWAP packets
 // follow in order): a frame's age from its controller read when it is sent.
@@ -234,7 +235,9 @@ void DrainRenderer() {
 }
 
 uint64_t g_constGens = 0;  // (RegisterFile::constGen values: never repeat, across sessions too)
-const bool g_gpuTrace = getenv("PS_GPU_TRACE") != nullptr;
+// PS_GPU_TRACE, or Log Level Debug (ps::LogTraces): the first 4000 packets, IBs, shader events.
+const bool g_gpuTraceEnv = getenv("PS_GPU_TRACE") != nullptr;
+inline bool GpuTrace() { return g_gpuTraceEnv || ps::LogTraces(); }
 const bool g_drawDiagnostics = getenv("PS_GPU_DIAGNOSTICS") != nullptr;
 const bool g_drawHooks = g_drawDiagnostics || getenv("PS_GPU_DRAWLOG") || getenv("PS_GPU_FIRSTUSE") ||
                          getenv("PS_GPU_TEXSTATS") || getenv("PS_GPU_TEXWATCH") || getenv("PS_GPU_TEXCHANGE") ||
@@ -940,7 +943,8 @@ void ExecutePacket(Reader& rd, int depth) {
   }
   uint32_t op = (h >> 8) & 0x7F, count = ((h >> 16) & 0x3FFF) + 1;
   // PS_GPU_IRQTRACE: the packets before each INTERRUPT (and the callback its wait is for).
-  static const bool irqTrace = getenv("PS_GPU_IRQTRACE") != nullptr;
+  static const bool irqTraceEnv = getenv("PS_GPU_IRQTRACE") != nullptr;
+  const bool irqTrace = irqTraceEnv || ps::LogTraces();
   static uint32_t recent[24][3];
   static uint32_t recentN = 0;
   static int irqTraced = 0, irqWaitNext = 0;
@@ -972,7 +976,7 @@ void ExecutePacket(Reader& rd, int depth) {
            rd.Peek(2), rd.Peek(3), GpuLoad((poll & ~3u) + 16), GpuLoad((poll & ~3u) + 20));
   }
   static int traced = 0;
-  if (g_gpuTrace && traced < 4000 && op != 0x36) {
+  if (GpuTrace() && traced < 4000 && op != 0x36) {
     traced++;
     PS_LOG("gpu", "pm4 op %02X count %u (depth %d)", op, count, depth);
   }
@@ -991,7 +995,7 @@ void ExecutePacket(Reader& rd, int depth) {
     case 0x3F:  // INDIRECT_BUFFER
     case 0x37: {
       take(2);
-      if (g_gpuTrace) PS_LOG("gpu", "  IB %08X len %u (raw %08X)", d[0], d[1] & 0xFFFFF, d[1]);
+      if (GpuTrace()) PS_LOG("gpu", "  IB %08X len %u (raw %08X)", d[0], d[1] & 0xFFFFF, d[1]);
       {
         if (g_swaps.load() == g_drawLogFrame)
           PS_LOG("draw", "IB %08X len %u", d[0], d[1] & 0xFFFFF);
@@ -1084,7 +1088,7 @@ void ExecutePacket(Reader& rd, int depth) {
       uint32_t v = (d[0] & 0x80000000) ? (uint32_t)g_swaps.load() : d[2];
       uint32_t addr = d[1];
       SignalStores(addr, {v});
-      if (g_gpuTrace) PS_LOG("gpu", "EVENT_WRITE_SHD init %08X addr %08X value %08X", d[0], d[1], v);
+      if (GpuTrace()) PS_LOG("gpu", "EVENT_WRITE_SHD init %08X addr %08X value %08X", d[0], d[1], v);
       return;
     }
     case 0x59: {  // EVENT_WRITE_CFL: cache flush done, writes a value like EVENT_WRITE_SHD
@@ -1312,7 +1316,7 @@ void CommandThread() {
   // in play the ring is never that quiet, so frames see no extra delay).
   auto lastWork = std::chrono::steady_clock::now();
   bool wasEmpty = false;
-  uint32_t coresFor = 0;  // the frame rate the thread's cores were last chosen for
+  uint32_t coresFor = ~0u;  // the frame rate and e-core limit the thread's cores were last chosen for
   while (g_running) {
     std::unique_lock<std::mutex> l(*g_ringMu);
     uint32_t wptr = g_ringDwords ? Reg(CP_RB_WPTR) % g_ringDwords : 0;
@@ -1329,17 +1333,20 @@ void CommandThread() {
     }
     lastWork = std::chrono::steady_clock::now();
     wasEmpty = false;
-    // At 30, 48 and 60 fps the efficiency cores do this thread's work (~4.5 ms
-    // of a 25 ms frame on a performance core, ~2.5-3 times that there: it fits a
-    // 16.7 ms frame too, for much less power); at 120 it keeps the scheduling it
-    // started with. (60 fps on them is the user's choice, to try on the device.)
-    if (const uint32_t fps = g_fps.load(std::memory_order_relaxed); fps != coresFor) {
-      coresFor = fps;
-      SetHostEfficientWhile(fps <= 60);
-      PS_LOG("gpu", "command thread %s (%u fps)", fps <= 60 ? "on the efficiency cores" : "as it started", fps);
+    // At the Performance tab's frame rate and below (GpuSetEfficientUpTo: 30, 48 or 60;
+    // 0 never) the efficiency cores do this thread's work (~4.5 ms of a 25 ms frame
+    // on a performance core, ~2.5-3 times that there: it fits a 16.7 ms frame too,
+    // for much less power); above it, it keeps the scheduling it started with.
+    if (const uint32_t fps = g_fps.load(std::memory_order_relaxed), upTo = g_efficientUpTo.load(std::memory_order_relaxed);
+        (fps | upTo << 16) != coresFor) {
+      coresFor = fps | upTo << 16;
+      const bool efficient = upTo && fps <= upTo;
+      SetHostEfficientWhile(efficient);
+      PS_LOG("gpu", "command thread %s (%u fps; e-cores at %u fps and below)",
+             efficient ? "on the efficiency cores" : "as it started", fps, upTo);
     }
     static int logged = 0;
-    if (g_gpuTrace && logged++ < 20) PS_LOG("gpu", "ring rptr %u -> wptr %u", g_rptr, wptr);
+    if (GpuTrace() && logged++ < 20) PS_LOG("gpu", "ring rptr %u -> wptr %u", g_rptr, wptr);
     Reader rd{g_ringBase, g_ringDwords, g_rptr, true};
     gpu::PhaseTimer busy(gpu::kPhaseBusy);
     while (rd.pos != wptr && g_running) {
@@ -1505,6 +1512,7 @@ void GpuSetFrameRate(uint32_t fps) {
   if (g_fps.exchange(fps) != fps) PS_LOG("gpu", "frame rate: %u fps", fps);
 }
 uint32_t GpuFrameRate() { return g_fps; }
+void GpuSetEfficientUpTo(uint32_t fps) { g_efficientUpTo = fps; }
 void GpuSetDisplayVsync(double steadySeconds, double refresh) {
   g_dispRefresh = refresh;
   g_dispVsync = steadySeconds;

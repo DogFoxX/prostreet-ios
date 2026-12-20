@@ -62,13 +62,17 @@ constantly looking at optimizations.
 - Anti-Aliasing: FXAA, SMAA, TAA, MSAA 2x (the game's) or 4x, Bilinear, or off
 - MetalFX Upscaling, with five upscaling targets
 - Anisotropic Filtering
-- Reflection Quality and Reflection Update Rate
+- Reflection Quality
 - Shadow Quality, from off to Ultra
 - Motion Blur on or off
 - Frame Rate Limit of 30, 40, 60 or 120 fps, with Match Screen Refresh Rate, Triple Buffer and
   Hold frames when late
 - An FPS counter and a performance overlay
 - An in-game menu that changes most of these while you play
+
+**Performance**: Optimized, Balanced or High Performance presets, or Custom: the GPU thread on the
+power-saving cores, the reflections' update rate, 30 fps in menus, and frame rate limits when the
+phone is warm or the battery is low.
 
 **Mods**, built in and off by default, each with its own options (see [Credits](#credits)):
 - Handling: Noob's Handling Overhaul, Sharp Driving

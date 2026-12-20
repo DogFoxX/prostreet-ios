@@ -76,6 +76,9 @@ static NSString* PSCash(int64_t cash);  // "$1,000"
 @interface PSLauncher () <UIDocumentPickerDelegate, UIScrollViewDelegate>
 @end
 
+// The Settings sheet's tabs, in _tabNames' order.
+enum PSTab : NSInteger { kTabDisplay, kTabPerformance, kTabGame, kTabControls, kTabCheats, kTabSystem };
+
 @implementation PSLauncher (EdgeProtection)
 // The game screen is presented over the launcher, the window's root: iOS asks
 // the root about edge gestures and the home indicator, so pass those to it.
@@ -146,7 +149,7 @@ static NSString* PSCash(int64_t cash);  // "$1,000"
 - (void)viewDidLoad {
   [super viewDidLoad];
   self.view.backgroundColor = PS_BG;
-  _tabNames = @[ @"Display", @"Game", @"Controls", @"Cheats", @"System" ];
+  _tabNames = @[ @"Display", @"Performance", @"Game", @"Controls", @"Cheats", @"System" ];  // (PSTab)
   [self buildHome];
   _pad = [[PSPadNav alloc] initWithRoot:self];
 
@@ -629,7 +632,7 @@ static std::string fs_name(const std::string& path) {
 - (void)controllersChanged {
   dispatch_async(dispatch_get_main_queue(), ^{
     for (UIView* v in self->_tabKeys) v.hidden = !PSPadConnected();
-    [self buildPage:2];
+    [self buildPage:kTabControls];
   });
 }
 
@@ -709,10 +712,11 @@ static std::string fs_name(const std::string& path) {
   ]];
 
   switch (tab) {
-    case 0: [self buildDisplay:page]; break;
-    case 1: [self buildGame:page]; break;
-    case 2: [self buildControls:page]; break;
-    case 3: [self buildCheats:page]; break;
+    case kTabDisplay: [self buildDisplay:page]; break;
+    case kTabPerformance: [self buildPerformance:page]; break;
+    case kTabGame: [self buildGame:page]; break;
+    case kTabControls: [self buildControls:page]; break;
+    case kTabCheats: [self buildCheats:page]; break;
     default: [self buildSystem:page]; break;
   }
 }
@@ -996,16 +1000,6 @@ static NSString* PSCash(int64_t cash) {
     [s addArrangedSubview:refl];
   }
   [s addArrangedSubview:[self divider]];
-  [s addArrangedSubview:[self dropdown:@"Reflection Update Rate"
-                                 values:@[ @"60", @"40", @"30", @"25", @"20", @"15" ]
-                                  names:@[ @"60/s", @"40/s", @"30/s", @"25/s", @"20/s", @"15/s" ]
-                               selected:[NSString stringWithFormat:@"%ld", (long)st.reflectionUpdateRate]
-                                enabled:nil
-                                 onPick:^(NSString* v) {
-                                   st.reflectionUpdateRate = v.integerValue;
-                                   [st save];
-                                 }]];
-  [s addArrangedSubview:[self divider]];
   [s addArrangedSubview:[self dropdown:@"Shadow Quality"
                                  values:@[ @"200", @"150", @"100", @"75", @"50", @"0" ]
                                   names:@[ @"Ultra", @"High", @"Normal (Game)", @"Low", @"Very Low", @"Off" ]
@@ -1130,6 +1124,88 @@ static NSString* PSCash(int64_t cash) {
   for (UIView* v in opacity.arrangedSubviews)  // (shared with the in-game menu, which keeps its own colour)
     if ([v isKindOfClass:UISlider.class]) ((UISlider*)v).minimumTrackTintColor = PS_ACCENT;
   [s addArrangedSubview:opacity];
+}
+
+// Performance (0.1.3, docs/MILESTONES.md): a preset, or each of its settings (Custom). They take
+// effect at the next Play (Game.mm: applyFrameRate, and before boot).
+- (void)buildPerformance:(UIStackView*)page {
+  PSSettings* st = PSSettings.shared;
+  UIStackView* s = [self card:@"Performance" in:page];
+  NSArray* presets = PSSettings.performancePresets;
+  PSMenuButton* preset = [self dropdown:@"Preset"
+                                 values:presets
+                                  names:[self names:presets with:^(NSString* v) { return [PSSettings performancePresetName:v]; }]
+                               selected:st.performancePreset
+                                enabled:nil
+                                 onPick:^(NSString* v) {
+                                   st.performancePreset = v;
+                                   [st save];
+                                 }];
+  [preset addHelp:PSHelp([st performancePresetHelp:st.performancePreset])];
+  [s addArrangedSubview:preset];
+  if (![st.performancePreset isEqualToString:@"custom"]) return;
+
+  s = [self card:@"Custom" in:page];
+  NSString* (^num)(NSInteger) = ^(NSInteger v) { return [NSString stringWithFormat:@"%ld", (long)v]; };
+  // A frame rate dropdown: "0" is Off.
+  PSMenuButton* (^fpsCap)(NSString*, NSArray<NSString*>*, NSInteger, void (^)(NSInteger)) =
+      ^(NSString* title, NSArray<NSString*>* values, NSInteger now, void (^set)(NSInteger)) {
+        NSMutableArray* names = [NSMutableArray array];
+        for (NSString* v in values) [names addObject:v.integerValue ? v : @"Off"];
+        return [self dropdown:title values:values names:names selected:num(now) enabled:nil onPick:^(NSString* v) {
+          set(v.integerValue);
+          [st save];
+        }];
+      };
+  PSMenuButton* ecores = [self dropdown:@"GPU Thread on E-Cores at"
+                                 values:@[ @"0", @"30", @"48", @"60" ]
+                                  names:@[ @"Never", @"30FPS", @"48FPS & below", @"60FPS & below" ]
+                               selected:num(st.customEcoresUpTo)
+                                enabled:nil
+                                 onPick:^(NSString* v) {
+                                   st.customEcoresUpTo = v.integerValue;
+                                   [st save];
+                                 }];
+  [ecores addHelp:PSHelp(@"The game's GPU work runs on the power-saving cores at this frame rate and below: less "
+                         @"battery usage and heat, a little more latency")];
+  [s addArrangedSubview:ecores];
+  [s addArrangedSubview:[self divider]];
+  PSMenuButton* refl = [self dropdown:@"Reflections Update Rate"
+                               values:@[ @"30", @"48", @"60", @"0" ]
+                                names:@[ @"30/s", @"48/s", @"60/s", @"Follow FPS Limit" ]
+                             selected:num(st.customReflectionRate)
+                              enabled:nil
+                               onPick:^(NSString* v) {
+                                 st.customReflectionRate = v.integerValue;
+                                 [st save];
+                               }];
+  [refl addHelp:PSHelp(@"How often car reflections and the rear-view mirror are redrawn. Follow FPS Limit redraws them "
+                       @"every frame")];
+  [s addArrangedSubview:refl];
+  [s addArrangedSubview:[self divider]];
+  [s addArrangedSubview:[self toggle:@"30FPS in Menus"
+                                help:@"Everywhere but a race being driven: menus, loading and the pause menu"
+                                  on:st.customMenus30
+                              action:@selector(menus30Changed:)]];
+  [s addArrangedSubview:[self divider]];
+  [s addArrangedSubview:fpsCap(@"FPS Limit at Fair Temp.", @[ @"0", @"30", @"48", @"60" ], st.customFairCap,
+                               ^(NSInteger v) { st.customFairCap = v; })];
+  [s addArrangedSubview:[self divider]];
+  [s addArrangedSubview:fpsCap(@"FPS Limit at Serious Temp.", @[ @"0", @"30", @"48" ], st.customSeriousCap,
+                               ^(NSInteger v) { st.customSeriousCap = v; })];
+  [s addArrangedSubview:[self divider]];
+  [s addArrangedSubview:fpsCap(@"FPS Limit at 50% Battery", @[ @"0", @"30", @"48", @"60" ], st.customBattery50Cap,
+                               ^(NSInteger v) { st.customBattery50Cap = v; })];
+  [s addArrangedSubview:[self divider]];
+  PSMenuButton* low = fpsCap(@"FPS Limit at 20% Battery", @[ @"0", @"30", @"48" ], st.customBattery20Cap,
+                             ^(NSInteger v) { st.customBattery20Cap = v; });
+  [low addHelp:PSHelp(@"Battery limits apply while the device isn't charging. The lowest limit that applies is used")];
+  [s addArrangedSubview:low];
+}
+
+- (void)menus30Changed:(UISwitch*)sw {
+  PSSettings.shared.customMenus30 = sw.on;
+  [PSSettings.shared save];
 }
 
 - (void)showDrawnSize {
@@ -1652,7 +1728,7 @@ static UIImage* PSChevron(BOOL open) {
            const int64_t cash = typed.longLongValue;
            std::string err;
            const bool ok = ps::WriteCareerCash(me->_active.dir, cash, &err);
-           [me buildPage:3];
+           [me buildPage:kTabCheats];
            [me showHome];  // (it shows the cash too)
            [me alert:ok ? @"Cash applied" : @"Cash not applied"
                message:ok ? [NSString stringWithFormat:@"Your Career now has %@.", PSCash(cash)] : PSNS(err)];
@@ -1817,13 +1893,31 @@ static UIImage* PSChevron(BOOL open) {
   UIStackView* resetRow = [[UIStackView alloc] initWithArrangedSubviews:@[ reset, [UIView new] ]];
   [s addArrangedSubview:resetRow];
 
-  // Not a section: a plain button at the bottom of the tab.
-  UIButton* logs = [self filePicker:@"Open Logs in Files" action:@selector(openLogs:)];
-  UIStackView* inset = [[UIStackView alloc] initWithArrangedSubviews:@[ logs ]];
-  inset.layoutMargins = UIEdgeInsetsMake(0, 4, 0, 4);
-  inset.layoutMarginsRelativeArrangement = YES;
-  [page setCustomSpacing:20 afterView:page.arrangedSubviews.lastObject];
-  [page addArrangedSubview:inset];
+  // Logging (0.1.3): what log.txt gets (src/core/log.h), and the log itself.
+  s = [self card:@"Logging" in:page];
+  PSSettings* st = PSSettings.shared;
+  PSMenuButton* level = [self dropdown:@"Log Level"
+                                values:@[ @"off", @"normal", @"debug" ]
+                                 names:@[ @"Off", @"Normal", @"Debug" ]
+                              selected:st.logLevel
+                               enabled:nil
+                                onPick:^(NSString* v) {
+                                  st.logLevel = v;
+                                  [st save];
+                                  PSApplyLogLevel();
+                                  PS_LOG("app", "log level: %s", v.UTF8String);
+                                }];
+  [level addHelp:PSHelp([st.logLevel isEqualToString:@"debug"] ? @"Increases battery usage and heat"
+                        : [st.logLevel isEqualToString:@"off"]
+                            ? @"Nothing is logged. The last log stays"
+                            : @"The game's start, crashes, settings and the device: enough to look into a problem")];
+  [s addArrangedSubview:level];
+  [s addArrangedSubview:[self divider]];
+  UIButton* open = [self filePicker:@"Open Latest Log" action:@selector(openLogs:)];
+  [open setTitleColor:UIColor.systemBlueColor forState:UIControlStateNormal];  // (the launcher's tint is dimmed under Settings)
+  [open setTitleColor:[UIColor colorWithWhite:1 alpha:0.4] forState:UIControlStateDisabled];
+  open.enabled = ![st.logLevel isEqualToString:@"off"];
+  [s addArrangedSubview:open];
 }
 
 - (NSString*)cacheDir {
@@ -2478,12 +2572,14 @@ static int PSCopyStatus(int what, int stage, copyfile_state_t state, const char*
 
 #pragma mark - Logs
 
-// Opens the Files app at the ProStreet folder, where log.txt lives. If Files cannot
-// be opened that way, share log.txt instead.
+// Opens log.txt, the latest log, in the Files app (with what is gathered written first). If
+// Files cannot be opened that way, share log.txt (and log.prev.txt) instead.
 - (void)openLogs:(UIButton*)sender {
+  ps::LogFlush();
+  NSString* at = [NSFileManager.defaultManager fileExistsAtPath:PSLogPath()] ? PSLogPath() : PSRoot();
   NSURL* files = [NSURL URLWithString:[@"shareddocuments://"
-                                          stringByAppendingString:[PSRoot() stringByAddingPercentEncodingWithAllowedCharacters:
-                                                                                NSCharacterSet.URLPathAllowedCharacterSet]]];
+                                          stringByAppendingString:[at stringByAddingPercentEncodingWithAllowedCharacters:
+                                                                               NSCharacterSet.URLPathAllowedCharacterSet]]];
   [UIApplication.sharedApplication openURL:files
                                    options:@{}
                          completionHandler:^(BOOL ok) {

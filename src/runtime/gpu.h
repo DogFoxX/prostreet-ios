@@ -29,6 +29,9 @@ void GpuSetSwapInterval(uint32_t vblanks);
 // takes effect from the next frame.
 void GpuSetFrameRate(uint32_t fps);
 uint32_t GpuFrameRate();
+// The GPU command thread runs on the efficiency cores at this frame rate and below
+// (Performance tab: 30, 48 or 60; 0 never; 60 until set). Any time, from the next batch.
+void GpuSetEfficientUpTo(uint32_t fps);
 // The screen's latest refresh (steady_clock seconds) and the time between
 // refreshes: the guest's vblanks (and 40/120 fps swaps) keep in step with it,
 // so a frame finished a fixed time after a vblank always makes the same refresh.

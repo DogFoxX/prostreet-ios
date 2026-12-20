@@ -1,6 +1,7 @@
 #include "threads.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <map>
@@ -590,10 +591,14 @@ void ProfileGuestThreads(double seconds) {
 
 // Declared in rt.h outside the namespace, next to GUEST_IMPORT.
 void TraceImport(const char* name, PPCContext& ctx) {
-  static const bool on = getenv("PS_TRACE_IMPORTS") != nullptr;
-  if (!on) return;
+  // PS_TRACE_IMPORTS: all of them; Log Level Debug: the first 20000 (a few seconds' worth).
+  static const bool env = getenv("PS_TRACE_IMPORTS") != nullptr;
+  static std::atomic<uint32_t> traced{0};
+  if (!env && (!ps::LogTraces() || traced.load(std::memory_order_relaxed) >= 20000)) return;
   rt::GuestThread* t = rt::CurrentThread();
   if (!t || t->id != 1) return;  // main thread only
+  if (!env && traced.fetch_add(1, std::memory_order_relaxed) == 19999)
+    PS_LOG("imp", "(the first 20000 traced; PS_TRACE_IMPORTS for all)");
   PS_LOG("imp", "%s r1 %08X lr %08llX args %08X %08X %08X %08X %08X", name, ctx.r1.u32, (unsigned long long)ctx.lr,
          ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32);
 }

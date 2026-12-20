@@ -376,7 +376,8 @@ GUEST_IMPORT(NtCreateFile) {
   uint32_t h = 0, info = 0;
   bool write = access & (0x40000000 | 0x2 | 0x4 | 0x10000000);
   uint32_t st = OpenPath(path, disposition, options, write, &h, &info);
-  if (getenv("PS_FCACHE_TRACE") && path.find("TRACKS") != std::string::npos)
+  static const bool fcacheEnv = getenv("PS_FCACHE_TRACE") != nullptr;
+  if ((fcacheEnv || ps::LogTraces()) && path.find("TRACKS") != std::string::npos)
     PS_LOG("file", "  NtCreateFile %s from lr %08llX r1 %08X", path.c_str(), (unsigned long long)ctx.lr, ctx.r1.u32);
   if (st == STATUS_SUCCESS) St32(ARG(3), h);
   SetIoStatus(ARG(6), st, info);
@@ -418,7 +419,8 @@ std::atomic<uint64_t> g_readBytes{0}, g_readCalls{0};
 void RecordRead(const OpenFile& f, uint64_t off, uint32_t len, uint32_t done, uint32_t buffer) {
   g_readBytes += done;
   g_readCalls++;
-  if (getenv("PS_READ_TRACE")) {
+  static const bool readEnv = getenv("PS_READ_TRACE") != nullptr;  // (or Log Level Debug)
+  if (readEnv || ps::LogTraces()) {
     size_t p = f.guestPath.find_last_of('\\');
     PS_LOG("file", "read %s @%llX %X", f.guestPath.c_str() + (p == std::string::npos ? 0 : p + 1),
            (unsigned long long)off, done);

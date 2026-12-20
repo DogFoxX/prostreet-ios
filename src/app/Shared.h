@@ -37,6 +37,8 @@ NSString* PSLogPath();
 // Opens log.txt: at app launch it carries on (a crashed session's log stays);
 // a game session moves it to log.prev.txt first (PSLogPrevPath) and starts anew.
 void PSLogStart(BOOL gameSession);
+// The Log Level setting (src/core/log.h) to the log; PSLogStart does it too.
+void PSApplyLogLevel();
 NSString* PSLogPrevPath();
 std::string PSStd(NSString* s);
 NSString* PSNS(const std::string& s);
@@ -110,7 +112,6 @@ NSString* PSPlayTime(int64_t seconds);
 // reflectionScale: percent of the game's own reflection sizes (cube faces 256x256,
 // mirror 320x240): 300 (Ultra), 200 (High), 100 (Normal, the game's), 75 (Low), 50 (Very Low).
 @property(nonatomic) NSInteger reflectionScale;
-@property(nonatomic) NSInteger reflectionUpdateRate;
 // shadowQuality: percent of the game's own 1600x1600 shadow map: 200 (Ultra), 150
 // (High), 100 (Normal, the game's), 75 (Low), 50 (Very Low); 0: no shadows.
 @property(nonatomic) NSInteger shadowQuality;
@@ -125,6 +126,29 @@ NSString* PSPlayTime(int64_t seconds);
 @property(nonatomic) BOOL frameBuffer;
 @property(nonatomic) BOOL tripleBuffer;
 @property(nonatomic) BOOL holdLateFrames;
+// Performance tab (0.1.3): a preset, or Custom with the custom* values (kept whatever preset is
+// chosen). `performance` gives the values in use. Frame rates: 0 is "Off" (no cap) or "Never".
+@property(nonatomic, copy) NSString* performancePreset;  // "optimized" | "balanced" (default) | "high" | "custom"
+@property(nonatomic) NSInteger customEcoresUpTo;         // GPU thread on the efficiency cores at this rate and below: 0, 30, 48, 60
+@property(nonatomic) NSInteger customReflectionRate;     // 30, 48, 60; 0: follows the frame rate (every frame)
+@property(nonatomic) BOOL customMenus30;                 // 30 fps whenever no race is driven
+@property(nonatomic) NSInteger customFairCap;            // 0, 30, 48, 60
+@property(nonatomic) NSInteger customSeriousCap;         // 0, 30, 48
+@property(nonatomic) NSInteger customBattery50Cap;       // 0, 30, 48, 60 (at 50% battery or less, not charging)
+@property(nonatomic) NSInteger customBattery20Cap;       // 0, 30, 48 (at 20% or less)
+typedef struct {
+  NSInteger ecoresUpTo, reflectionRate;
+  BOOL menus30;
+  NSInteger fairCap, seriousCap, battery50Cap, battery20Cap;
+} PSPerformance;
+@property(nonatomic, readonly) PSPerformance performance;
+- (PSPerformance)performanceOf:(NSString*)preset;
++ (NSArray<NSString*>*)performancePresets;
++ (NSString*)performancePresetName:(NSString*)preset;
+// What a preset sets, for its help text (Custom: what Custom is).
+- (NSString*)performancePresetHelp:(NSString*)preset;
+// Log Level (System tab, src/core/log.h): "off" | "normal" (default) | "debug".
+@property(nonatomic, copy) NSString* logLevel;
 // Controls. Deadzones: "default" | "off" | "5" .. "50" (percent, steps of 5).
 @property(nonatomic) BOOL rumble;
 @property(nonatomic) double rumbleStrength;  // 0..16, steps of 0.5; 1 = the game's own strength (Game.mm)

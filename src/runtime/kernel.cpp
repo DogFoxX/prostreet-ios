@@ -653,6 +653,12 @@ GUEST_IMPORT(NtQueryVirtualMemory) {
 
 GUEST_IMPORT(NtProtectVirtualMemory) { RT_RETURN(STATUS_SUCCESS); }
 
+// PS_TRACE_PHYS, or Log Level Debug: physical allocations with who made them.
+static bool PhysTrace() {
+  static const bool env = getenv("PS_TRACE_PHYS") != nullptr;
+  return env || ps::LogTraces();
+}
+
 GUEST_IMPORT(MmAllocatePhysicalMemoryEx) {
   // (flags, size, protect, minAddress, maxAddress, alignment)
   uint32_t align = ARG(8) ? ARG(8) : 0x1000;
@@ -660,14 +666,14 @@ GUEST_IMPORT(MmAllocatePhysicalMemoryEx) {
   if ((ARG(5) & 0x80000000u) && align < 0x1000000) align = 0x1000000;  // MEM_16MB_PAGES
   else if ((ARG(5) & 0x20000000u) && align < 0x10000) align = 0x10000;  // MEM_LARGE_PAGES (64 KiB)
   uint32_t a = Alloc(Region::Physical, ARG(4), align);
-  if (getenv("PS_TRACE_PHYS"))
+  if (PhysTrace())
     PS_LOG("mem", "phys alloc %X (prot %X, range %08X-%08X, align %X) -> %08X%s", ARG(4), ARG(5), ARG(6), ARG(7),
            ARG(8), a, GuestBacktrace(&ctx).c_str());
   RT_RETURN(a);
 }
 GUEST_IMPORT(MmAllocatePhysicalMemory) { RT_RETURN(Alloc(Region::Physical, ARG(4), 0x1000)); }
 GUEST_IMPORT(MmFreePhysicalMemory) {
-  if (getenv("PS_TRACE_PHYS")) PS_LOG("mem", "phys free %08X (type %X)%s", ARG(4), ARG(3), GuestBacktrace(&ctx).c_str());
+  if (PhysTrace()) PS_LOG("mem", "phys free %08X (type %X)%s", ARG(4), ARG(3), GuestBacktrace(&ctx).c_str());
   Free(ARG(4));
 }
 GUEST_IMPORT(MmGetPhysicalAddress) { RT_RETURN(ARG(3) & 0x1FFFFFFF); }

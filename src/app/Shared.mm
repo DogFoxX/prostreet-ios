@@ -107,7 +107,14 @@ NSString* PSLogPath() { return [PSRoot() stringByAppendingPathComponent:@"log.tx
 
 NSString* PSLogPrevPath() { return [PSRoot() stringByAppendingPathComponent:@"log.prev.txt"]; }
 
+void PSApplyLogLevel() {
+  NSString* v = PSSettings.shared.logLevel;
+  const bool debug = [v isEqualToString:@"debug"];
+  ps::SetLogLevel([v isEqualToString:@"off"] ? ps::LogLevel::Off : debug ? ps::LogLevel::Debug : ps::LogLevel::Normal, debug);
+}
+
 void PSLogStart(BOOL gameSession) {
+  PSApplyLogLevel();
   ps::LogOpen(PSStd(PSLogPath()), gameSession);
   if (!gameSession) PS_LOG("app", "---- app launch ----");
   struct utsname u;
@@ -290,8 +297,6 @@ NSString* PSPlayTime(int64_t s) {
         NSNumber* old = @{@0 : @100, @1024 : @75, @768 : @50}[d[@"reflectionResolution"]];
         if (old) s.reflectionScale = old.integerValue;
       }
-      if ([@[ @60, @40, @30, @25, @20, @15 ] containsObject:d[@"reflectionUpdateRate"]])
-        s.reflectionUpdateRate = [d[@"reflectionUpdateRate"] integerValue];
       if ([@[ @200, @150, @100, @75, @50, @0 ] containsObject:d[@"shadowQuality"]]) {
         s.shadowQuality = [d[@"shadowQuality"] integerValue];
       } else if ([d[@"shadowResolution"] isKindOfClass:NSNumber.class]) {
@@ -313,6 +318,18 @@ NSString* PSPlayTime(int64_t s) {
         s.rumbleStrength = std::clamp(round([d[@"rumbleStrength"] doubleValue] * 2) / 2, 0.0, 16.0);
       if ([PSSettings.deadzones containsObject:d[@"leftStickDeadzone"]]) s.leftStickDeadzone = d[@"leftStickDeadzone"];
       if ([PSSettings.deadzones containsObject:d[@"rightStickDeadzone"]]) s.rightStickDeadzone = d[@"rightStickDeadzone"];
+      if ([PSSettings.performancePresets containsObject:d[@"performancePreset"]]) s.performancePreset = d[@"performancePreset"];
+      if ([@[ @0, @30, @48, @60 ] containsObject:d[@"customEcoresUpTo"]]) s.customEcoresUpTo = [d[@"customEcoresUpTo"] integerValue];
+      if ([@[ @30, @48, @60, @0 ] containsObject:d[@"customReflectionRate"]])
+        s.customReflectionRate = [d[@"customReflectionRate"] integerValue];
+      if ([d[@"customMenus30"] isKindOfClass:NSNumber.class]) s.customMenus30 = [d[@"customMenus30"] boolValue];
+      if ([@[ @0, @30, @48, @60 ] containsObject:d[@"customFairCap"]]) s.customFairCap = [d[@"customFairCap"] integerValue];
+      if ([@[ @0, @30, @48 ] containsObject:d[@"customSeriousCap"]]) s.customSeriousCap = [d[@"customSeriousCap"] integerValue];
+      if ([@[ @0, @30, @48, @60 ] containsObject:d[@"customBattery50Cap"]])
+        s.customBattery50Cap = [d[@"customBattery50Cap"] integerValue];
+      if ([@[ @0, @30, @48 ] containsObject:d[@"customBattery20Cap"]])
+        s.customBattery20Cap = [d[@"customBattery20Cap"] integerValue];
+      if ([@[ @"off", @"normal", @"debug" ] containsObject:d[@"logLevel"]]) s.logLevel = d[@"logLevel"];
       if ([d[@"gyroSteering"] isKindOfClass:NSNumber.class]) s.gyroSteering = [d[@"gyroSteering"] boolValue];
       if ([d[@"gyroMaxRotation"] isKindOfClass:NSNumber.class])
         s.gyroMaxRotation = std::clamp<NSInteger>(lround([d[@"gyroMaxRotation"] doubleValue] / 45) * 45, 45, 1080);
@@ -358,7 +375,6 @@ NSString* PSPlayTime(int64_t s) {
   self.upscaling = NO;
   self.upscalingTarget = @"quality";
   self.reflectionScale = 100;
-  self.reflectionUpdateRate = 30;
   self.shadowQuality = 100;
   self.aspectRatio = @"game";
   self.motionBlur = YES;
@@ -367,6 +383,15 @@ NSString* PSPlayTime(int64_t s) {
   self.frameBuffer = NO;
   self.tripleBuffer = NO;
   self.holdLateFrames = NO;
+  self.performancePreset = @"balanced";
+  self.customEcoresUpTo = 60;
+  self.customReflectionRate = 30;
+  self.customMenus30 = YES;
+  self.customFairCap = 48;
+  self.customSeriousCap = 30;
+  self.customBattery50Cap = 48;
+  self.customBattery20Cap = 30;
+  self.logLevel = @"normal";
   self.rumble = YES;
   self.rumbleStrength = 1;
   self.leftStickDeadzone = @"default";
@@ -409,7 +434,6 @@ NSString* PSPlayTime(int64_t s) {
     @"upscaling" : @(self.upscaling),
     @"upscalingTarget" : self.upscalingTarget,
     @"reflectionScale" : @(self.reflectionScale),
-    @"reflectionUpdateRate" : @(self.reflectionUpdateRate),
     @"shadowQuality" : @(self.shadowQuality),
     @"aspectRatio" : self.aspectRatio,
     @"motionBlur" : @(self.motionBlur),
@@ -419,6 +443,15 @@ NSString* PSPlayTime(int64_t s) {
     @"frameBuffer" : @(self.frameBuffer),
     @"tripleBuffer" : @(self.tripleBuffer),
     @"holdLateFrames" : @(self.holdLateFrames),
+    @"performancePreset" : self.performancePreset,
+    @"customEcoresUpTo" : @(self.customEcoresUpTo),
+    @"customReflectionRate" : @(self.customReflectionRate),
+    @"customMenus30" : @(self.customMenus30),
+    @"customFairCap" : @(self.customFairCap),
+    @"customSeriousCap" : @(self.customSeriousCap),
+    @"customBattery50Cap" : @(self.customBattery50Cap),
+    @"customBattery20Cap" : @(self.customBattery20Cap),
+    @"logLevel" : self.logLevel,
     @"rumble" : @(self.rumble),
     @"rumbleStrength" : @(self.rumbleStrength),
     @"leftStickDeadzone" : self.leftStickDeadzone,
@@ -432,6 +465,43 @@ NSString* PSPlayTime(int64_t s) {
   if (self.overlayMoved)
     d[@"performanceOverlayPosition"] = @{@"x" : @(round(self.overlayOrigin.x)), @"y" : @(round(self.overlayOrigin.y))};
   return d;
+}
+
+// The Performance tab's presets (docs/MILESTONES.md, 0.1.3).
++ (NSArray<NSString*>*)performancePresets {
+  return @[ @"optimized", @"balanced", @"high", @"custom" ];
+}
++ (NSString*)performancePresetName:(NSString*)preset {
+  return @{@"optimized" : @"Optimized", @"balanced" : @"Balanced", @"high" : @"High Performance", @"custom" : @"Custom"}[preset]
+             ?: preset;
+}
+- (PSPerformance)performanceOf:(NSString*)preset {
+  // {e-cores up to, reflections/s (0: every frame), 30 in menus, Fair, Serious, 50% battery, 20% battery}
+  if ([preset isEqualToString:@"optimized"]) return {60, 30, YES, 48, 30, 48, 30};
+  if ([preset isEqualToString:@"high"]) return {0, 0, NO, 0, 60, 0, 48};
+  if ([preset isEqualToString:@"custom"])
+    return {self.customEcoresUpTo, self.customReflectionRate, self.customMenus30,      self.customFairCap,
+            self.customSeriousCap, self.customBattery50Cap,   self.customBattery20Cap};
+  return {48, 48, YES, 48, 30, 48, 30};  // Balanced
+}
+- (PSPerformance)performance {
+  return [self performanceOf:self.performancePreset];
+}
+- (NSString*)performancePresetHelp:(NSString*)preset {
+  if ([preset isEqualToString:@"custom"]) return @"Choose each setting below.";
+  const PSPerformance p = [self performanceOf:preset];
+  NSString* (^cap)(NSInteger) = ^NSString*(NSInteger fps) {
+    return fps ? [NSString stringWithFormat:@"%ld FPS", (long)fps] : @"No limit";
+  };
+  return [@[
+    [NSString stringWithFormat:@"GPU thread on E-Cores: %@",
+                               p.ecoresUpTo ? [NSString stringWithFormat:@"%ld FPS & below", (long)p.ecoresUpTo] : @"Never"],
+    [NSString stringWithFormat:@"Reflections Update Rate: %@",
+                               p.reflectionRate ? [NSString stringWithFormat:@"%ld/s", (long)p.reflectionRate] : @"Follow FPS Limit"],
+    [NSString stringWithFormat:@"Menus: %@", p.menus30 ? @"30 FPS" : @"No limit"],
+    [NSString stringWithFormat:@"Fair Temp.: %@ · Serious Temp.: %@", cap(p.fairCap), cap(p.seriousCap)],
+    [NSString stringWithFormat:@"50%% Battery: %@ · 20%% Battery: %@", cap(p.battery50Cap), cap(p.battery20Cap)],
+  ] componentsJoinedByString:@"\n"];
 }
 
 + (NSArray<NSString*>*)antiAliasingModes {
