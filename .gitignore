@@ -36,5 +36,3 @@ version.json
 # Made by tools/recomp.py
 recomp/.prostreet.gen.toml
 recomp/code_pointers.txt
-
-screenshots/

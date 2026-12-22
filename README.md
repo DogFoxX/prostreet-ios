@@ -13,6 +13,11 @@
 
 ## About
 
+<p align="center">
+  <img src="screenshots/Race-Touch-Controls.png" alt="A race with the touch controls" width="49%">
+  <img src="screenshots/Drag-Touch-Controls.png" alt="A drag race with the touch controls" width="49%">
+</p>
+
 This project uses [XenonRecomp](https://github.com/hedge-dev/XenonRecomp) to recompile the
 game's Xbox 360 code into C++, ahead of time. Everything that runs that code on iOS is the
 project's own custom runtime: the stand-in for the console's operating system, the Metal
