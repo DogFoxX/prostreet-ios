@@ -75,7 +75,7 @@ struct WorkCounters {
   std::atomic<uint64_t> depthKept{0}, depthUnstored{0};    // (edram_targets.h)
   std::atomic<uint64_t> clearsLoaded{0}, clearsDrawn{0}, clearPasses{0};  // (edram_targets.h)
   std::atomic<uint64_t> texUploads{0}, texUploadBytes{0}, presentUs{0}, presentBesideUs{0}, signals{0}, heldSignals{0}, handedOver{0},
-      resolvedInPass{0}, inPassUnused{0};
+      resolvedInPass{0}, inPassUnused{0}, colourUnstored{0}, racePasses{0}, cubeAhead{0}, cubeSplits{0};
   std::atomic<uint64_t> indexedDraws{0}, indexConverts{0}, indexBytes{0};
   std::atomic<uint64_t> probeNs{0}, probes{0};
   std::atomic<uint64_t> constUploads{0}, texSlotHits{0}, texSlotLookups{0}, texBindsSkipped{0};
@@ -657,6 +657,8 @@ struct CubeEntry {
   id<MTLTexture> tex, view;  // the faces, and the view with the fetch's swizzle that shaders sample
   uint64_t face[6] = {};  // per face: resolve version or memory content hash it holds
   uint64_t checkedFrame = 0, checkedGen = 0, lastUsed = 0;
+  TextureFetch fetch{};        // what it was last sampled with
+  bool fromResolves = false;  // all faces drawn by the GPU (the cars' reflections)
 };
 
 struct PixelVariant {
@@ -927,6 +929,7 @@ class MetalRenderer final : public Renderer {
 
   // ------------------------------------------------------------ interface
   void Draw(const DrawCall& d) override {
+    if (depthCopyHeld_) ReleaseDepthCopy(d.regs);
     regs_ = d.regs;
     NextCommand();
     uint32_t mode = (*regs_)[RB_MODECONTROL] & 7;
@@ -969,6 +972,7 @@ class MetalRenderer final : public Renderer {
 
   void WaitIdle() override {
     // The queue runs in order: once this buffer completes, all earlier ones have.
+    ReleaseDepthCopy();
     EndEncoder();
     CommitAndWait();
     NewCommandBuffer();
@@ -1001,6 +1005,7 @@ class MetalRenderer final : public Renderer {
   // Everything queued has finished on the GPU (and every signal has landed)
   // when this returns.
   void Sync() override {
+    ReleaseDepthCopy();
     if (encoder_ || dirty_) {
       g_work.syncs++;
       EndEncoder();
@@ -1020,6 +1025,7 @@ class MetalRenderer final : public Renderer {
   // console's does: the game waits for its fences itself.)
   bool Signal(std::function<void()> store, bool urgent) override {
     PhaseTimer pt(kPhaseSignals);
+    ReleaseDepthCopy();
     g_work.signals++;
     if (HoldsFence(encoder_ && !needPassRestart_, InFlight(), urgent)) {
       held_.push_back(std::move(store));
@@ -1048,6 +1054,7 @@ class MetalRenderer final : public Renderer {
 
   void Swap(const SwapInfo& s) override {
     PhaseTimer pt(kPhaseSwap);
+    ReleaseDepthCopy();
     EndEncoder();
     NextCommand();
     ApplyLiveSettings();
@@ -1352,10 +1359,10 @@ class MetalRenderer final : public Renderer {
       for (NSUInteger i = 0; i < 4; ++i) {
         if (!passColor_[i]) continue;
         MTLStoreAction action = passColor_[i] == fullyClearedNext ? MTLStoreActionDontCare : MTLStoreActionStore;
-        // A resolve of it comes now (Resolve): averaged into its destination as the pass ends, and still stored, so
-        // whatever comes instead finds it as it was (the copy is then done as before).
+        // Its copy comes now (Resolve): averaged into the plan's spare as the pass ends. If the copy also clears all of
+        // it, nothing reads the 4x image again, so it isn't stored.
         if (resolveNow_ && int(i) == passResolveIdx_ && action == MTLStoreActionStore)
-          action = MTLStoreActionStoreAndMultisampleResolve;
+          action = inPass_.only ? MTLStoreActionMultisampleResolve : MTLStoreActionStoreAndMultisampleResolve;
         [encoder_ setColorStoreAction:action atIndex:i];
       }
       if (passDepth_) {
@@ -1418,39 +1425,54 @@ class MetalRenderer final : public Renderer {
         passResolveSrc_ = p.src;
         passResolveDest_ = p.spare;
         passResolveKey_ = p.destKey;
-        passResolveAfterDepth_ = p.afterDepth;
         return;
       }
     }
   }
-  // A copy (Resolve), before it ends the pass: whether the pass averages its target into the planned destination as
-  // it ends. Its own copy (the colour, whole, into that destination), or a depth copy the planned one comes right after.
-  void InPassResolveNow(uint32_t src, uint32_t pitch, uint32_t rows, uint32_t samples, int32_t x0, int32_t y0, int32_t x1,
-                        int32_t y1) {
+  // Whether the colour copy in *regs_ is the one planned for the open pass: its target, whole, into that destination.
+  bool PlannedCopy(uint32_t src, uint32_t pitch, uint32_t rows, uint32_t samples, int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+    if (!encoder_ || passResolveIdx_ < 0 || passReadsDest_ || passColor_[passResolveIdx_] != passResolveSrc_) return false;
     const RegisterFile& r = *regs_;
-    if (src == 4) {
-      depthEnd_ = {};
-      for (int i = 0; i < 4; i++) depthEnd_.colors[i] = encoder_ ? passColor_[i] : nil;
-      depthEnd_.seq = cmdSeq_;
-    }
-    if (!encoder_ || passResolveIdx_ < 0 || passReadsDest_ || passColor_[passResolveIdx_] != passResolveSrc_) return;
-    if (src == 4) {
-      if (!passResolveAfterDepth_) return;
-    } else {
-      const uint32_t ci = r[src == 0 ? RB_COLOR_INFO : RB_COLOR1_INFO + src - 1], info = r[RB_COPY_DEST_INFO];
-      RenderTarget& rt = Target(ci & 0xFFF, pitch, (ci >> 16) & 0xF, false, rows, samples);
-      if (!encoder_ || rt.tex != passResolveSrc_ || (int32_t(info << 10) >> 26) != 0 ||
-          (r[RB_COPY_DEST_BASE] & 0x1FFFF000u) != passResolveKey_ || !ClearsAll(x0, y0, x1, y1, rt.width, rt.height))
-        return;
-    }
+    const uint32_t ci = r[src == 0 ? RB_COLOR_INFO : RB_COLOR1_INFO + src - 1], info = r[RB_COPY_DEST_INFO];
+    const uint32_t fmt = (ci >> 16) & 0xF;
+    RenderTarget& rt = Target(ci & 0xFFF, pitch, fmt, false, rows, samples);
+    return encoder_ && rt.tex == passResolveSrc_ && fmt != kColor_8_8_8_8_GAMMA && (int32_t(info << 10) >> 26) == 0 &&
+           (r[RB_COPY_DEST_BASE] & 0x1FFFF000u) == passResolveKey_ && ClearsAll(x0, y0, x1, y1, rt.width, rt.height);
+  }
+  // The pass that ends now averages its target for that copy. `cleared`: the copy then clears all of it.
+  void AverageInPass(bool cleared) {
     resolveNow_ = true;
-    inPass_ = {passResolveSrc_, passResolveDest_, passResolveKey_, cmdSeq_};
+    inPass_ = {passResolveSrc_, passResolveDest_, passResolveKey_, cmdSeq_, cleared};
+    if (cleared) g_work.colourUnstored++;
+  }
+  // The race view ends with a copy of its depth, then one of its colour that clears both. The depth's would end the pass
+  // before the colour's is known, so in a pass with a planned resolve it waits for the next command (its registers kept).
+  bool HoldDepthCopy() {
+    if (!encoder_ || passResolveIdx_ < 0 || passReadsDest_) return false;
+    depthCopyRegs_ = *regs_;
+    depthCopyHeld_ = true;
+    return true;
+  }
+  // The waiting depth copy is done now: before the command in `next`, or (nil) before a fence, sync or swap.
+  void ReleaseDepthCopy(const RegisterFile* next = nullptr) {
+    if (!depthCopyHeld_) return;
+    depthCopyHeld_ = false;
+    const RegisterFile* now = regs_;
+    if (next && ((*next)[RB_MODECONTROL] & 7) == 6) {
+      regs_ = next;
+      const uint32_t cc = (*next)[RB_COPY_CONTROL], src = cc & 7;
+      int32_t x0, y0, x1, y1;
+      if (src < 4 && ((cc >> 20) & 3) <= 1 && ResolveArea(x0, y0, x1, y1) &&
+          PlannedCopy(src, (*next)[RB_SURFACE_INFO] & 0x3FFF, uint32_t(y1), PassSamples((*next)[RB_SURFACE_INFO]), x0, y0, x1, y1))
+        AverageInPass((cc >> 8) & 1);
+    }
+    regs_ = &depthCopyRegs_;
+    Resolve(true);
+    regs_ = now;
   }
   // A 4x colour target's copy: whole into `dest` (nil: not, or not the way an in-pass resolve can do it).
   // The plan keeps its spare while the destination stays (its texture may change: handovers, the spare swapped in).
   void LearnInPassResolve(id<MTLTexture> src, id<MTLTexture> dest, uint32_t key) {
-    bool afterDepth = cmdSeq_ == depthEnd_.seq + 1, had = false;
-    for (id<MTLTexture> c : depthEnd_.colors) had |= c == src;
     auto it = std::find_if(plans_.begin(), plans_.end(), [&](const ResolvePlan& p) { return p.src == src; });
     if (!dest) {
       if (it != plans_.end()) plans_.erase(it);
@@ -1461,7 +1483,7 @@ class MetalRenderer final : public Renderer {
       it = plans_.insert(plans_.end(), ResolvePlan{});
     }
     id<MTLTexture> spare = it->destKey == key ? it->spare : nil;
-    *it = ResolvePlan{src, spare, key, afterDepth && had};
+    *it = ResolvePlan{src, spare, key};
   }
 
   uint8_t* Arena(uint32_t off) const { return static_cast<uint8_t*>(upload_[arena_].contents) + off; }
@@ -2061,7 +2083,8 @@ class MetalRenderer final : public Renderer {
 
   // Cube maps: faces are 2D surfaces one aligned face size apart, as D3D
   // lays them out and as the game resolves its live environment map.
-  id<MTLTexture> GetCube(const TextureFetch& f) {
+  // `ahead`: from RefreshCubes, between passes: only faces the GPU drew.
+  id<MTLTexture> GetCube(const TextureFetch& f, bool ahead = false) {
     if (f.type() != 2) return nil;
     uint32_t w = f.width(), h = f.height();
     TextureFetch face = f;
@@ -2071,10 +2094,11 @@ class MetalRenderer final : public Renderer {
     if (!faceBytes) return nil;
     uint64_t key = Fnv(f.d, sizeof f.d);
     CubeEntry& c = cubes_[key];
-    c.lastUsed = frame_;
+    if (!ahead) c.lastUsed = frame_;
     if (c.tex && c.checkedFrame == frame_ && c.checkedGen == resolveGen_) return c.view;
     c.checkedFrame = frame_;
     c.checkedGen = resolveGen_;
+    c.fetch = f;
 
     ResolveEntry* res[6];
     MTLPixelFormat pf = MTLPixelFormatInvalid;
@@ -2083,6 +2107,11 @@ class MetalRenderer final : public Renderer {
       res[i] = LiveResolve(face);
       if (res[i] && (res[i]->width < w || res[i]->height < h)) res[i] = nullptr;
       if (res[i] && pf == MTLPixelFormatInvalid) pf = res[i]->tex.pixelFormat;
+    }
+    c.fromResolves = std::all_of(res, res + 6, [](ResolveEntry* e) { return e != nullptr; });
+    if (ahead && !c.fromResolves) {  // (a face from memory may need a sync: left to the draw that samples it)
+      c.checkedFrame = 0;
+      return nil;
     }
     bool bcData = false;  // memory faces upload blocks as they are (else decoded to RGBA16F)
     if (pf == MTLPixelFormatInvalid) {
@@ -2118,6 +2147,8 @@ class MetalRenderer final : public Renderer {
         if (res[i]->tex.pixelFormat != pf) continue;
         if (static int told = 0; res[i]->swapped && told++ < 4)  // (HandsOver leaves square ones out)
           PS_LOG("metal", "cube face %08X was handed over: red and blue exchanged", face.base());
+        if (encoder_) g_work.cubeSplits++;
+        else if (ahead) g_work.cubeAhead++;
         EndEncoder();  // the draw is redone in a new pass (see DrawPrimitives)
         if (scaleX_ != scale_) {  // drawn wider than tall: the face's part, resampled square
           MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -2178,6 +2209,16 @@ class MetalRenderer final : public Renderer {
       PS_LOG("metal", "cube map %08X: %ux%u fmt %u, faces from %s", f.base(), w, h, f.format(),
              res[0] ? "resolves" : "memory");
     return c.view;
+  }
+
+  // Before a pass begins: the cubes sampled lately get the faces drawn since. (To 0.1.4-1 the first draw that sampled
+  // one did it, which ended the race view's pass in the middle: its targets stored and loaded once more.)
+  void RefreshCubes() {
+    for (auto& [key, c] : cubes_)
+      if (c.fromResolves && c.checkedGen != resolveGen_ && frame_ - c.lastUsed <= 2) {
+        const TextureFetch f = c.fetch;
+        GetCube(f, true);
+      }
   }
 
   void EvictTextures() {
@@ -2552,6 +2593,7 @@ class MetalRenderer final : public Renderer {
     if (!same) {
       EndEncoder();
       needPassRestart_ = false;
+      if (pitch >= 1280) RefreshCubes();
       MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
       // The pass covers its area only (the smallest attachment's rows): the
       // GPU loads and stores nothing outside it, and leaves it as it was.
@@ -2592,6 +2634,7 @@ class MetalRenderer final : public Renderer {
       }
       passSerial_++;  // (a new encoder: nothing bound yet)
       g_work.passes++;
+      if (pitch >= 1280 && depth && colorMask) g_work.racePasses++;
       passW_ = pitch;
       passH_ = passH;
       dirty_ = true;
@@ -2876,21 +2919,17 @@ class MetalRenderer final : public Renderer {
   }
 
   // ------------------------------------------------------------ resolves
-  void Resolve() {
-    PhaseTimer pt(kPhaseResolves);
-    texGen_++;  // (what a fetch reads may now come from this resolve)
+  // The area the copy or clear in *regs_ takes, in its target; false: none.
+  bool ResolveArea(int32_t& x0, int32_t& y0, int32_t& x1, int32_t& y1) {
     const RegisterFile& r = *regs_;
-    uint32_t cc = r[RB_COPY_CONTROL];
-    uint32_t src = cc & 7, cmd = (cc >> 20) & 3;
-    bool colorClear = (cc >> 8) & 1, depthClear = (cc >> 9) & 1;
     VertexFetch vf{r[SHADER_CONSTANT_FETCH_00_0], r[SHADER_CONSTANT_FETCH_00_0 + 1]};
-    if (vf.type() != 3 || vf.sizeDwords() != 6) return;
+    if (vf.type() != 3 || vf.sizeDwords() != 6) return false;
     float half = (r[PA_SU_VTX_CNTL] & 1) ? 0.f : 0.5f;
     int32_t fx[6];
     for (int i = 0; i < 6; i++)
       fx[i] = int32_t(std::lround((AsFloat(mem_.Load32(vf.address() + i * 4, vf.endian())) + half) * 256.f));
-    int32_t x0 = (std::min({fx[0], fx[2], fx[4]}) + 127) >> 8, y0 = (std::min({fx[1], fx[3], fx[5]}) + 127) >> 8;
-    int32_t x1 = (std::max({fx[0], fx[2], fx[4]}) + 127) >> 8, y1 = (std::max({fx[1], fx[3], fx[5]}) + 127) >> 8;
+    x0 = (std::min({fx[0], fx[2], fx[4]}) + 127) >> 8, y0 = (std::min({fx[1], fx[3], fx[5]}) + 127) >> 8;
+    x1 = (std::max({fx[0], fx[2], fx[4]}) + 127) >> 8, y1 = (std::max({fx[1], fx[3], fx[5]}) + 127) >> 8;
     // The resolve quad is in screen space; the window offset moves it into EDRAM.
     int32_t ox = 0, oy = 0;
     if (r[PA_SU_SC_MODE_CNTL] & (1u << 16)) {
@@ -2908,12 +2947,26 @@ class MetalRenderer final : public Renderer {
     uint32_t pitch = r[RB_SURFACE_INFO] & 0x3FFF;
     x1 = std::min(x1, int32_t(pitch & ~7u));
     x0 = std::min(x0, x1);
-    if (x0 >= x1 || y0 >= y1) return;
+    return x0 < x1 && y0 < y1;
+  }
+
+  // (`released`: a depth copy that waited, see HoldDepthCopy)
+  void Resolve(bool released = false) {
+    PhaseTimer pt(kPhaseResolves);
+    texGen_++;  // (what a fetch reads may now come from this resolve)
+    const RegisterFile& r = *regs_;
+    uint32_t cc = r[RB_COPY_CONTROL];
+    uint32_t src = cc & 7, cmd = (cc >> 20) & 3;
+    bool colorClear = (cc >> 8) & 1, depthClear = (cc >> 9) & 1;
+    int32_t x0, y0, x1, y1;
+    if (!ResolveArea(x0, y0, x1, y1)) return;
+    const uint32_t pitch = r[RB_SURFACE_INFO] & 0x3FFF;
     // Copies must see all producer stores. Only a clear-only packet can defer
     // ending the producer until OweClear knows the exact texture and extent.
     const uint32_t surfSamples = PassSamples(r[RB_SURFACE_INFO]);  // (the targets the pass before it drew to)
     if (cmd <= 1) {
-      InPassResolveNow(src, pitch, uint32_t(y1), surfSamples, x0, y0, x1, y1);
+      if (src < 4 && PlannedCopy(src, pitch, uint32_t(y1), surfSamples, x0, y0, x1, y1)) AverageInPass(colorClear);
+      if (src == 4 && !released && !colorClear && !depthClear && HoldDepthCopy()) return;
       // A colour copy that also clears all of the depth target: nothing reads
       // the depth just drawn, so it isn't stored.
       id<MTLTexture> unread = nil;
@@ -3289,7 +3342,10 @@ class MetalRenderer final : public Renderer {
     cy1 = std::min<int32_t>(cy1, int32_t(dh));
     MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = e.tex;
-    const char* fs = rt.samples > 1 ? (depth ? "copy_depth_ms_ps" : "copy_ms_ps") : (depth ? "copy_depth_ps" : "copy_ps");
+    id<MTLTexture> from = rt.tex;
+    bool ms = rt.samples > 1;
+    if (!depth && inPass_.only && inPass_.src == rt.tex) from = inPass_.dest, ms = false, inPass_ = {};  // (the 4x image wasn't stored)
+    const char* fs = ms ? (depth ? "copy_depth_ms_ps" : "copy_ms_ps") : (depth ? "copy_depth_ps" : "copy_ps");
     id<MTLRenderPipelineState> copyPipe = UtilityPipeline(fs, pf, MTLPixelFormatInvalid);
     // Utility triangle: all channels, no blending, depth test or discard.
     // Test the final scaled rectangle against the parent texture, not the pass area.
@@ -3315,7 +3371,7 @@ class MetalRenderer final : public Renderer {
           SX(x0) - SX(dx0), SY(y0) - SY(dy0), std::ldexp(1.f, bias),
           (swap ? 1u : 0u) | (rt.format == kColor_8_8_8_8_GAMMA ? 2u : 0u)};
       [enc setFragmentBytes:&args length:sizeof args atIndex:0];
-      [enc setFragmentTexture:rt.tex atIndex:0];
+      [enc setFragmentTexture:from atIndex:0];
       [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     }
     [enc endEncoding];
@@ -3348,23 +3404,21 @@ class MetalRenderer final : public Renderer {
   struct ResolvePlan {
     id<MTLTexture> src, spare;
     uint32_t destKey = 0;
-    bool afterDepth = false;  // the copy comes right after a depth copy that ends the pass
   };
   std::vector<ResolvePlan> plans_;  // learned from the frame before (LearnInPassResolve)
   int passResolveIdx_ = -1;         // the open pass's attachment with a resolve texture
   id<MTLTexture> passResolveSrc_ = nil, passResolveDest_ = nil;  // (Dest: the plan's spare)
   uint32_t passResolveKey_ = 0;
-  bool passResolveAfterDepth_ = false, passReadsDest_ = false;
-  bool resolveNow_ = false;  // the pass ends for that copy (EndEncoder: store and resolve)
+  bool passReadsDest_ = false;
+  bool resolveNow_ = false;  // the pass ends for that copy (EndEncoder: resolve, and store unless inPass_.only)
   struct InPass {
     id<MTLTexture> src, dest;  // (dest: the spare averaged into)
     uint32_t key = 0;
     uint64_t seq = 0;
-  } inPass_;  // averaged at a pass's end, for the copy expected now or as the next command
-  struct DepthEnd {
-    id<MTLTexture> colors[4];
-    uint64_t seq = 0;
-  } depthEnd_;  // the colour attachments of the pass the last depth copy ended
+    bool only = false;  // the 4x image wasn't stored: the average is all there is
+  } inPass_;  // averaged at a pass's end, for the copy done now or as the next command
+  RegisterFile depthCopyRegs_;  // of a depth copy that waits for the next command (HoldDepthCopy)
+  bool depthCopyHeld_ = false;
   uint64_t cmdSeq_ = 0;  // Draw calls (draws, copies, clears), for "the next command"  // Extended Mipmaps (MetalOptions::extendMipmaps)
   bool ms2_ = true, ms4_ = true;  // the device multisamples at 2x / 4x
   id<MTLTexture> post_[5];  // (unused), edges, weights, result, alternate TAA result
@@ -3775,6 +3829,10 @@ MetalPresentStats GetMetalStats() {
   s.handedOver = g_work.handedOver.load();
   s.resolvedInPass = g_work.resolvedInPass.load();
   s.inPassUnused = g_work.inPassUnused.load();
+  s.colourUnstored = g_work.colourUnstored.load();
+  s.racePasses = g_work.racePasses.load();
+  s.cubeAhead = g_work.cubeAhead.load();
+  s.cubeSplits = g_work.cubeSplits.load();
   s.probeNs = g_work.probeNs.load();
   s.probes = g_work.probes.load();
   s.constUploads = g_work.constUploads.load();
