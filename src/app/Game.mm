@@ -2925,7 +2925,7 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   if (frames) {  // what each frame took on the GPU thread, to see what grows when the frame rate drops
     const gpu::MetalPresentStats& p = _perfWork;
     double n = double(frames);
-    PS_LOG("perf", "gpu work a frame: %.0f draws (%.0f indexed; %.1f index buffers converted, %.0f KiB), %.1f passes, %.1f resolves (%.1f handed over, not copied), clears %.1f on load %.1f drawn %.1f in a pass of their own, depth kept for %.1f draws and %.1f not stored, %.1f command buffers (%.1f syncs: "
+    PS_LOG("perf", "gpu work a frame: %.0f draws (%.0f indexed; %.1f index buffers converted, %.0f KiB), %.1f passes, %.1f resolves (%.1f handed over and %.1f done in their pass, not copied; %.1f done in a pass unused), clears %.1f on load %.1f drawn %.1f in a pass of their own, depth kept for %.1f draws and %.1f not stored, %.1f command buffers (%.1f syncs: "
            "%.1f texture, %.2f upload arena), %.1f fences without a wait (%.1f held to their pass's end), %.1f texture uploads (%.0f KiB); present %.2f ms (%.2f beside the frame's own work); "
            "GPU clock probe %.3f ms (%llu); %.0f constant uploads (%.0f KiB), texture slots %.0f cached / %.0f looked up, "
            "%.0f binds skipped, %.0f already-bound cache hits/frame; %.2f crop blits avoided/frame; "
@@ -2933,7 +2933,7 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
            "skipped, %.1f write faults, %.1f file reads, %.1f pages protected (%llu read-only now)",
            (st.draws - p.draws) / n, (st.indexedDraws - p.indexedDraws) / n, (st.indexConverts - p.indexConverts) / n,
            (st.indexBytes - p.indexBytes) / n / 1024.0, (st.passes - p.passes) / n, (st.resolves - p.resolves) / n,
-           (st.handedOver - p.handedOver) / n,
+           (st.handedOver - p.handedOver) / n, (st.resolvedInPass - p.resolvedInPass) / n, (st.inPassUnused - p.inPassUnused) / n,
            (st.clearsLoaded - p.clearsLoaded) / n, (st.clearsDrawn - p.clearsDrawn) / n, (st.clearPasses - p.clearPasses) / n,
            (st.depthKept - p.depthKept) / n, (st.depthUnstored - p.depthUnstored) / n,
            (st.commits - p.commits) / n, (st.syncs - p.syncs) / n, (st.texSyncs - p.texSyncs) / n,

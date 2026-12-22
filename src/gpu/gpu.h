@@ -139,6 +139,7 @@ struct MetalPresentStats {
   uint64_t depthKept = 0, depthUnstored = 0;
   uint64_t presentBesideUs = 0;  // of presentUs, while the frame's own work still ran
   uint64_t texUploads = 0, texUploadBytes = 0, presentUs = 0;
+  uint64_t resolvedInPass = 0, inPassUnused = 0;  // of 4x resolves, averaged as their pass ended (not copied); averaged for a copy that didn't come
   uint64_t handedOver = 0;  // of resolves, not copied: the target's texture given to the destination (HandsOver)
   uint64_t heldSignals = 0;  // of signals, held until their pass ended (Renderer::Signal)
   uint64_t signals = 0;  // fences and memory writes, landed when the GPU got there (no wait)
