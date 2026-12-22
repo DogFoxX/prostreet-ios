@@ -237,8 +237,14 @@ void DrainRenderer() {
 
 uint64_t g_constGens = 0;  // (RegisterFile::constGen values: never repeat, across sessions too)
 // PS_GPU_TRACE, or Log Level Debug (ps::LogTraces): the first 4000 packets, IBs, shader events.
+// (Debug: 4000 IBs and shader events too, or a race writes ~6,900 lines a second. PS_GPU_TRACE: all of those.)
 const bool g_gpuTraceEnv = getenv("PS_GPU_TRACE") != nullptr;
 inline bool GpuTrace() { return g_gpuTraceEnv || ps::LogTraces(); }
+// An IB or shader event to log (the command thread only).
+inline bool GpuTraceBuffer() {
+  static int traced = 0;
+  return g_gpuTraceEnv || (traced < 4000 && ps::LogTraces() && ++traced);
+}
 const bool g_drawDiagnostics = getenv("PS_GPU_DIAGNOSTICS") != nullptr;
 const bool g_drawHooks = g_drawDiagnostics || getenv("PS_GPU_DRAWLOG") || getenv("PS_GPU_FIRSTUSE") ||
                          getenv("PS_GPU_TEXSTATS") || getenv("PS_GPU_TEXWATCH") || getenv("PS_GPU_TEXCHANGE") ||
@@ -996,7 +1002,7 @@ void ExecutePacket(Reader& rd, int depth) {
     case 0x3F:  // INDIRECT_BUFFER
     case 0x37: {
       take(2);
-      if (GpuTrace()) PS_LOG("gpu", "  IB %08X len %u (raw %08X)", d[0], d[1] & 0xFFFFF, d[1]);
+      if (GpuTraceBuffer()) PS_LOG("gpu", "  IB %08X len %u (raw %08X)", d[0], d[1] & 0xFFFFF, d[1]);
       {
         if (g_swaps.load() == g_drawLogFrame)
           PS_LOG("draw", "IB %08X len %u", d[0], d[1] & 0xFFFFF);
@@ -1089,7 +1095,7 @@ void ExecutePacket(Reader& rd, int depth) {
       uint32_t v = (d[0] & 0x80000000) ? (uint32_t)g_swaps.load() : d[2];
       uint32_t addr = d[1];
       SignalStores(addr, {v});
-      if (GpuTrace()) PS_LOG("gpu", "EVENT_WRITE_SHD init %08X addr %08X value %08X", d[0], d[1], v);
+      if (GpuTraceBuffer()) PS_LOG("gpu", "EVENT_WRITE_SHD init %08X addr %08X value %08X", d[0], d[1], v);
       return;
     }
     case 0x59: {  // EVENT_WRITE_CFL: cache flush done, writes a value like EVENT_WRITE_SHD
