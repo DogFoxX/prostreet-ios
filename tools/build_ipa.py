@@ -359,10 +359,8 @@ def main():
     icons = make_icons(app_dir)
     assets = os.path.join(ROOT, "assets")
     shutil.copy(os.path.join(assets, "hero.png"), os.path.join(app_dir, "hero.png"))  # the launcher's hero image
-    for svg in glob.glob(os.path.join(assets, "icons", "*.svg")):  # UI icons (the launcher's, the in-game menu's gear)
+    for svg in glob.glob(os.path.join(assets, "icons", "*.svg")):  # the touch controls' icons
         shutil.copy(svg, os.path.join(app_dir, os.path.basename(svg)))
-    for svg in glob.glob(os.path.join(assets, "icons", "xbox-btns", "*.svg")):  # the controller's buttons: xbox-1.svg (A) to xbox-8.svg (Menu)
-        shutil.copy(svg, os.path.join(app_dir, "xbox-" + os.path.basename(svg)))
     for name in ("hdui.pak", "hdliveries.pak"):  # the HD texture mods (tools/gen_textures.py)
         shutil.copy(os.path.join(ROOT, "out", "mods", name), os.path.join(app_dir, name))
     with open(os.path.join(app_dir, "Info.plist"), "wb") as f:
