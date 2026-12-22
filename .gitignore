@@ -31,7 +31,6 @@ tools/gen_mods.py
 tools/gen_stubs.py
 tools/ppcdis.py
 tools/xexdump/analyse_probe.cpp
-version.json
 
 # Made by tools/recomp.py
 recomp/.prostreet.gen.toml
