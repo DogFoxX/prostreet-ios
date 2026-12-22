@@ -99,7 +99,7 @@ def load(path=None):
     return Toolchain(path)
 
 
-VERSION_RE = re.compile(r"^\d+(\.\d+){0,2}$")  # what iOS takes as CFBundleShortVersionString
+VERSION_RE = re.compile(r"^\d+(\.\d+){0,2}(-\d+)?$")  # "0.1.3", or "0.1.3-1" for a test build of it
 
 
 def version(override=None):
@@ -114,7 +114,7 @@ def version(override=None):
             raise SystemExit(f"{path} has no 'version:'")
     v = str(v).strip()
     if not VERSION_RE.match(v):
-        raise SystemExit(f"version '{v}' must be one to three numbers separated by dots, like 0.1.0")
+        raise SystemExit(f"version '{v}' must be one to three numbers separated by dots, like 0.1.0 (or 0.1.0-1)")
     return v
 
 

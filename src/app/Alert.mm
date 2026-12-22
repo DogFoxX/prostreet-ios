@@ -16,6 +16,7 @@ struct PSAlertChoice {
 @interface PSPadAlert : UIViewController
 - (instancetype)initWithTitle:(NSString*)title message:(NSString*)message choices:(const std::vector<PSAlertChoice>&)choices;
 @property(nonatomic, copy) NSString* detail;
+@property(nonatomic, copy) NSAttributedString* attributedMessage;
 @end
 
 @implementation PSPadAlert {
@@ -70,7 +71,11 @@ struct PSAlertChoice {
   title.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
   UILabel* message = PSBody(_message ?: @"");
   message.textColor = [UIColor colorWithWhite:1 alpha:0.8];
-  message.hidden = !_message.length;
+  if (_attributedMessage.length) {
+    message.attributedText = _attributedMessage;
+    message.accessibilityLabel = _message;
+  }
+  message.hidden = !_message.length && !_attributedMessage.length;
   _detailLabel = PSBody(_detail ?: @"");
   _detailLabel.font = [UIFont monospacedDigitSystemFontOfSize:16 weight:UIFontWeightSemibold];
   _detailLabel.hidden = !_detail.length;
@@ -160,9 +165,10 @@ static NSString* MessageWith(NSString* message, NSString* detail) {
 
 - (UIViewController*)controller {
   for (PSAlertChoice& c : _choices) c.primary = _preferred && [c.title isEqualToString:_preferred];
-  if (PSPadConnected()) {
+  if (PSPadConnected() || _attributedMessage.length) {
     PSPadAlert* p = [[PSPadAlert alloc] initWithTitle:_title message:_message choices:_choices];
     p.detail = _detail;
+    p.attributedMessage = _attributedMessage;
     _shown = p;
     return p;
   }

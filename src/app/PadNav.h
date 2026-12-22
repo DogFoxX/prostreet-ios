@@ -7,9 +7,23 @@
 BOOL PSPadConnected(void);
 extern NSNotificationName const PSPadChanged;  // the first one was connected, or the last one has gone
 
-// The controller's buttons, by the number of their icon (icons/xbox-btns).
+// Whose buttons the connected controller has. With more than one, the one used last counts; Xbox
+// while there is none.
+BOOL PSPadIsPlayStation(void);
+extern NSNotificationName const PSPadStyleChanged;  // the icons are other ones now
+// The controller's own icon name for "view" or "menu" (a DualSense's Create and Options have no
+// fixed one); nil if it has none, or the same for both.
+NSString* PSPadSystemSymbol(NSString* control);
+// What a PlayStation controller's button is called ("a": "Cross"); nil with others, and for what
+// has the same name on both.
+NSString* PSPadPlayStationTitle(NSString* control);
+// Calls `set` now and whenever the icons change, as long as `owner` lives (one for each owner;
+// `set` must hold it weakly).
+void PSPadKeepIcon(NSObject* owner, void (^set)(void));
+
+// The controller's buttons.
 typedef NS_ENUM(NSInteger, PSPadKey) { PSPadA = 1, PSPadB, PSPadX, PSPadY, PSPadLB, PSPadRB };
-UIImage* PSPadIcon(PSPadKey key, CGFloat size);
+UIImage* PSPadIcon(PSPadKey key, CGFloat size);  // the connected controller's glyph, white; `size` as a font's
 
 @interface UIView (PSPad)
 @property(nonatomic) PSPadKey padKey;  // a button: pressed with this one, wherever the outline is
@@ -20,6 +34,11 @@ UIImage* PSPadIcon(PSPadKey key, CGFloat size);
 // as their padKey. The one for Y only shows while the outline is there.
 @property(nonatomic) BOOL padCard;
 @property(nonatomic) BOOL padTop;  // a scroll view: what the outline goes to is always scrolled to its top
+@end
+
+// A view controller over the launcher that reads the controller itself (Remap.mm's "press a
+// button"): while it is in front the outline stays away and no button does anything.
+@protocol PSPadOwnInput <NSObject>
 @end
 
 // A button whose menu a controller can use too. With one, it gets a list of our own: nothing can

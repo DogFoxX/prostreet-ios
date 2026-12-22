@@ -12,6 +12,7 @@
 
 #import "Audio.h"
 #import "Gyro.h"
+#import "PadNav.h"
 #import "Shared.h"
 
 #include <algorithm>
@@ -45,6 +46,7 @@ extern uint8_t* g_base;  // guest address space (runtime/memory.cpp)
 #include "../runtime/pause.h"
 #include "../runtime/profile.h"
 #include "../runtime/reflections.h"
+#include "../runtime/remap.h"
 #include "../runtime/shadow.h"
 #include "../runtime/threads.h"
 #include "../runtime/title_update.h"
@@ -654,6 +656,7 @@ static void RefreshPads() {  // (connected, disconnected, started)
   CHHapticEngine* _engine;
   id<CHHapticPatternPlayer> _player;
   BOOL _active;
+  BOOL _stopped;  // the engine: by the system (the app was away, the controller slept)
   int _errors;
 }
 static void LogRumbleError(const char* what, NSError* err) {
@@ -673,20 +676,20 @@ static void LogRumbleError(const char* what, NSError* err) {
   }
   __weak PSRumbleMotor* weak = self;
   _engine.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
-    PSRumbleMotor* m = weak;
-    if (!m) return;
     PS_LOG("input", "rumble: haptics engine stopped (reason %ld)", (long)reason);
-    m->_player = nil;
-    m->_active = NO;
+    dispatch_async(dispatch_get_main_queue(), ^{ [weak lost]; });  // (these come on a thread of the engine's)
   };
   _engine.resetHandler = ^{
-    PSRumbleMotor* m = weak;
-    if (!m) return;
-    m->_player = nil;
-    m->_active = NO;
-    [m->_engine startAndReturnError:nil];
+    dispatch_async(dispatch_get_main_queue(), ^{ [weak lost]; });
   };
   return self;
+}
+// The engine and its player are gone: made again at the next rumble.
+- (void)lost {
+  _player = nil;
+  _active = NO;
+  _stopped = YES;
+  _errors = 0;
 }
 - (void)setLevel:(float)level {
   if (!_engine || _errors > 8) return;
@@ -695,6 +698,14 @@ static void LogRumbleError(const char* what, NSError* err) {
     if (_player && _active) [_player stopAtTime:0 error:nil];
     _active = NO;
     return;
+  }
+  if (_stopped) {
+    if (![_engine startAndReturnError:&err]) {
+      _errors++;
+      LogRumbleError("starting the haptics engine again", err);
+      return;
+    }
+    _stopped = NO;
   }
   if (!_player) {
     CHHapticEventParameter* p = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity
@@ -713,7 +724,7 @@ static void LogRumbleError(const char* what, NSError* err) {
     if (!_player) {
       _errors++;
       LogRumbleError("making the haptic player", err);
-      [_engine startAndReturnError:nil];  // (a stopped engine: try again next time)
+      _stopped = YES;  // (start it again next time)
       return;
     }
     _active = NO;
@@ -727,6 +738,7 @@ static void LogRumbleError(const char* what, NSError* err) {
   if (!_active) {
     if ([_player startAtTime:0 error:&err]) {
       _active = YES;
+      _errors = 0;
     } else {
       _errors++;
       LogRumbleError("starting the player", err);
@@ -745,6 +757,8 @@ static void LogRumbleError(const char* what, NSError* err) {
 // Motors per controller, created on first use; touched on the main queue only.
 static NSMapTable<GCController*, NSArray<PSRumbleMotor*>*>* g_rumbleMotors;
 static std::mutex g_rumbleMu;
+// A controller whose haptics didn't start: when to try again, and how often it was tried.
+static NSMapTable<GCController*, NSArray<NSNumber*>*>* g_rumbleRetry;
 static uint32_t g_rumbleWant[4];  // (left << 16) | right, as the game last sent
 static bool g_rumbleQueued = false;
 
@@ -765,11 +779,15 @@ static void ApplyRumble() {
     g_rumbleQueued = false;
   }
   if (!g_rumbleMotors) g_rumbleMotors = [NSMapTable weakToStrongObjectsMapTable];
+  if (!g_rumbleRetry) g_rumbleRetry = [NSMapTable weakToStrongObjectsMapTable];
   for (uint32_t u = 0; u < 4; u++) {
     GCController* c = PadController(u);
     if (!c || !c.haptics) continue;
     NSArray<PSRumbleMotor*>* motors = [g_rumbleMotors objectForKey:c];
     if (!motors) {
+      NSArray<NSNumber*>* retry = [g_rumbleRetry objectForKey:c];
+      const int tries = retry[1].intValue;
+      if (retry && (tries >= 5 || CACurrentMediaTime() < retry[0].doubleValue)) continue;
       NSSet<GCHapticsLocality>* where = c.haptics.supportedLocalities;
       PSRumbleMotor *l = nil, *r = nil;
       if ([where containsObject:GCHapticsLocalityLeftHandle] && [where containsObject:GCHapticsLocalityRightHandle]) {
@@ -779,12 +797,19 @@ static void ApplyRumble() {
       if (l && r) {
         motors = @[ l, r ];
       } else {
+        [l stop];
+        [r stop];
         PSRumbleMotor* all = [[PSRumbleMotor alloc] initWithController:c locality:GCHapticsLocalityDefault];
         motors = all ? @[ all ] : @[];
       }
+      PS_INFO("input", "rumble: %s, %s", c.vendorName.UTF8String ?: "controller",
+              motors.count == 2 ? "left and right grips" : motors.count ? "whole controller" : "haptics failed to start");
+      if (!motors.count) {
+        [g_rumbleRetry setObject:@[ @(CACurrentMediaTime() + 3), @(tries + 1) ] forKey:c];
+        continue;
+      }
       [g_rumbleMotors setObject:motors forKey:c];
-      PS_LOG("input", "rumble: %s, %s", c.vendorName.UTF8String ?: "controller",
-             motors.count == 2 ? "left and right grips" : motors.count ? "whole controller" : "no haptics");
+      [g_rumbleRetry removeObjectForKey:c];
     }
     // The game asks for motor speeds (0..65535; ProStreet uses about 5-30%),
     // which a 360 pad turns into motor drive directly. Core Haptics intensity
@@ -821,6 +846,19 @@ static void StopRumble() {  // main queue
   for (GCController* c in g_rumbleMotors.keyEnumerator)
     for (PSRumbleMotor* m in [g_rumbleMotors objectForKey:c]) [m stop];
   [g_rumbleMotors removeAllObjects];
+  [g_rumbleRetry removeAllObjects];
+}
+
+// Xbox and PlayStation controllers come the same way on iOS (GameController for the buttons, Core
+// Haptics for the motors): what kind it is, and which parts of it can rumble.
+static void LogController(const char* what, GCController* c) {
+  NSArray* where = [c.haptics.supportedLocalities.allObjects sortedArrayUsingSelector:@selector(compare:)];
+  GCExtendedGamepad* g = c.extendedGamepad;
+  PS_INFO("input", "%s: %s (%s), haptics: %s, icons of A, options, menu: %s, %s, %s", what,
+          c.vendorName.UTF8String ?: "unnamed", c.productCategory.UTF8String ?: "unknown kind",
+          c.haptics ? [where componentsJoinedByString:@", "].UTF8String : "none",
+          g.buttonA.unmappedSfSymbolsName.UTF8String ?: "none", g.buttonOptions.unmappedSfSymbolsName.UTF8String ?: "none",
+          g.buttonMenu.unmappedSfSymbolsName.UTF8String ?: "none");
 }
 
 // Full-screen view whose layer the Metal renderer presents into.
@@ -951,7 +989,7 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
   if (!(self = [super init])) return nil;
   _host = host;
   _apply = apply;
-  UIImage* gear = PSSvgImage(@"gear", 20) ?: [UIImage systemImageNamed:@"gearshape.fill"];
+  UIImage* gear = PSSymbol(@"gearshape.fill", 18, UIImageSymbolWeightRegular);
   UIButton* b = [UIButton buttonWithType:UIButtonTypeSystem];
   [b setImage:gear forState:UIControlStateNormal];
   b.tintColor = UIColor.whiteColor;
@@ -1770,23 +1808,22 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
     return;
   }
   UIFont* font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];  // (the quit notice's)
-  CGFloat iconSize = std::ceil(font.lineHeight * 1.3);  // (a quarter of the icon is room around it)
   NSDictionary* attrs = @{NSFontAttributeName : font, NSForegroundColorAttributeName : UIColor.whiteColor};
   NSMutableAttributedString* text = [[NSMutableAttributedString alloc] initWithString:@"Hold " attributes:attrs];
-  auto icon = ^(NSString* name, NSString* fallback) {
-    UIImage* img = [PSSvgImage(name, iconSize) imageWithTintColor:UIColor.whiteColor renderingMode:UIImageRenderingModeAlwaysOriginal];
+  auto icon = ^(NSString* control, NSString* fallback) {
+    UIImage* img = PSPadGlyph(control, font.pointSize * 1.15);
     if (!img) {
       [text appendAttributedString:[[NSAttributedString alloc] initWithString:fallback attributes:attrs]];
       return;
     }
     NSTextAttachment* a = [NSTextAttachment new];
     a.image = img;
-    a.bounds = CGRectMake(0, (font.capHeight - iconSize) / 2, iconSize, iconSize);  // centred on the capitals
+    a.bounds = CGRectMake(0, (font.capHeight - img.size.height) / 2, img.size.width, img.size.height);  // centred on the capitals
     [text appendAttributedString:[NSAttributedString attributedStringWithAttachment:a]];
   };
-  icon(@"xbox-7", @"Select");
+  icon(@"view", PSPadPlayStationTitle(@"view") ?: @"Select");
   [text appendAttributedString:[[NSAttributedString alloc] initWithString:@" + " attributes:attrs]];
-  icon(@"xbox-8", @"Start");
+  icon(@"menu", PSPadPlayStationTitle(@"menu") ?: @"Start");
   [text appendAttributedString:[[NSAttributedString alloc] initWithString:@" to quit" attributes:attrs]];
   UILabel* label = [UILabel new];
   label.attributedText = text;
@@ -2041,12 +2078,12 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
   rt::InputSetRumbleSink(RumbleSink);
   [self startGyro];
   for (GCController* c in GCController.controllers)
-    PS_LOG("input", "controller: %s", c.vendorName.UTF8String ?: "unnamed");
+    LogController("controller", c);
   [_observers addObject:[NSNotificationCenter.defaultCenter addObserverForName:GCControllerDidConnectNotification
                                                                          object:nil queue:nil
                                                                      usingBlock:^(NSNotification* n) {
     GCController* c = n.object;
-    PS_LOG("input", "controller connected: %s", c.vendorName.UTF8String ?: "unnamed");
+    LogController("controller connected", c);
     WatchController(c);
     RefreshPads();
   }]];
@@ -2210,6 +2247,16 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
         return path ? path.fileSystemRepresentation : "";
       };
       rt::SetHdTextures(pack(st.hdUi, @"hdui"), pack(st.hdLiveries, @"hdliveries"));
+    }
+    {  // Remapped driving controls (Controls tab, "Remap Controls")
+      rt::DriveControl binds[rt::kDriveActionCount];
+      for (int i = 0; i < rt::kDriveActionCount; i++) {
+        NSString* bind = st.driveBinds[@(rt::kDriveActions[i].id)];
+        binds[i] = rt::DriveControl::kNone;
+        for (size_t c = 1; c < size_t(rt::DriveControl::kCount); c++)
+          if ([bind isEqualToString:@(rt::kDriveControls[c].id)]) binds[i] = rt::DriveControl(c);
+      }
+      rt::SetDriveBinds(binds);
     }
     {  // Cheats
       rt::CheatChoice cheats;

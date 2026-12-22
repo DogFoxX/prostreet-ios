@@ -108,7 +108,7 @@ def info_plist(version, icons):
         "CFBundleName": APP,
         "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": version,
-        "CFBundleVersion": version,
+        "CFBundleVersion": version.replace("-", "."),  # (numbers and dots only)
         "CFBundleSupportedPlatforms": ["iPhoneOS"],
         "DTPlatformName": "iphoneos",
         "DTSDKName": "iphoneos27.2",

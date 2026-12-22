@@ -9,6 +9,7 @@
 #import "Game.h"
 #import "Gyro.h"
 #import "PadNav.h"
+#import "Remap.h"
 #import "Shared.h"
 #import "Sheet.h"
 
@@ -238,7 +239,7 @@ static UIStackView* PSFact(NSString* caption, UILabel* value) {
   _play.accessibilityLabel = @"Play";
   _play.padFirst = YES;
   _play.titleLabel.font = [UIFont systemFontOfSize:18 weight:UIFontWeightBold];
-  UIImage* icon = PSSvgImage(@"play", 22);
+  UIImage* icon = PSSymbol(@"play.fill", 18, UIImageSymbolWeightRegular);
   [_play setImage:icon forState:UIControlStateNormal];
   [_play setImage:icon forState:UIControlStateDisabled];
   _play.tintColor = PS_BG2;
@@ -248,7 +249,7 @@ static UIStackView* PSFact(NSString* caption, UILabel* value) {
   [_play addTarget:self action:@selector(play) forControlEvents:UIControlEventTouchUpInside];
 
   UIButton* settings = [UIButton buttonWithType:UIButtonTypeCustom];
-  [settings setImage:PSSvgImage(@"settings", 34) forState:UIControlStateNormal];
+  [settings setImage:PSSymbol(@"slider.horizontal.3", 26, UIImageSymbolWeightMedium) forState:UIControlStateNormal];
   settings.tintColor = PS_ACCENT;
   settings.accessibilityLabel = @"Settings";
   [settings.widthAnchor constraintEqualToConstant:60].active = YES;
@@ -563,7 +564,8 @@ static UIStackView* PSFact(NSString* caption, UILabel* value) {
 
 - (UIButton*)tabKey:(PSPadKey)key label:(NSString*)label by:(NSInteger)by {
   UIButton* b = [UIButton buttonWithType:UIButtonTypeCustom];
-  [b setImage:PSPadIcon(key, 34) forState:UIControlStateNormal];
+  __weak UIButton* weakKey = b;
+  PSPadKeepIcon(b, ^{ [weakKey setImage:PSPadIcon(key, 24) forState:UIControlStateNormal]; });
   b.adjustsImageWhenHighlighted = NO;
   b.tintColor = UIColor.whiteColor;
   b.accessibilityLabel = label;
@@ -1239,6 +1241,8 @@ static NSString* PSCash(int64_t cash) {
     [s addArrangedSubview:none];
   }
   [s addArrangedSubview:[self divider]];
+  [s addArrangedSubview:[self remapRow]];
+  [s addArrangedSubview:[self divider]];
 
   UIStackView* rumble = [UIStackView new];
   rumble.axis = UILayoutConstraintAxisVertical;
@@ -1289,6 +1293,38 @@ static NSString* PSCash(int64_t cash) {
                                   [st save];
                                 }]];
   [self gyroSettings:page];
+}
+
+// "Remap Controls": a row that opens its sheet (Remap.h).
+- (UIView*)remapRow {
+  UIButton* row = [UIButton buttonWithType:UIButtonTypeCustom];
+  row.accessibilityLabel = @"Remap Controls";
+  UILabel* t = PSBody(@"Remap Controls");
+  t.font = [UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
+  UIStackView* text = [[UIStackView alloc] initWithArrangedSubviews:@[ t, PSHelp(@"Set in-game controls to Configuration 1") ]];
+  text.axis = UILayoutConstraintAxisVertical;
+  text.spacing = 2;
+  UIImageView* chevron = [[UIImageView alloc]
+      initWithImage:[UIImage systemImageNamed:@"chevron.right"
+                            withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:14 weight:UIImageSymbolWeightSemibold]]];
+  chevron.tintColor = [UIColor colorWithWhite:1 alpha:0.55];
+  [chevron setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+  UIStackView* line = [[UIStackView alloc] initWithArrangedSubviews:@[ text, chevron ]];
+  line.spacing = 10;
+  line.alignment = UIStackViewAlignmentCenter;
+  line.userInteractionEnabled = NO;
+  line.translatesAutoresizingMaskIntoConstraints = NO;
+  [row addSubview:line];
+  [NSLayoutConstraint activateConstraints:@[
+    [line.topAnchor constraintEqualToAnchor:row.topAnchor],
+    [line.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
+    [line.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+    [line.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+  ]];
+  __weak PSLauncher* weakSelf = self;
+  [row addAction:[UIAction actionWithHandler:^(UIAction*) { [weakSelf show:PSRemapSheet()]; }]
+      forControlEvents:UIControlEventTouchUpInside];
+  return row;
 }
 
 // "Gyro Settings": steering with the phone turned like a wheel (Gyro.h). Max. Rotation, Deadzone and
@@ -2367,8 +2403,8 @@ static int PSCopyStatus(int what, int stage, copyfile_state_t state, const char*
     if (me && i < (NSInteger)me->_profiles.size()) [me confirmDelete:me->_profiles[i]];
   }];
   UIStackView* bar = [[UIStackView alloc] initWithArrangedSubviews:@[
-    PSSheetTextButton(@"Export", PSSvgImage(@"export", 22), NO, ^{ [weakSelf chooseExport]; }),
-    PSSheetTextButton(@"Import", PSSvgImage(@"import", 22), YES, ^{ [weakSelf pickProfiles]; }),
+    PSSheetTextButton(@"Export", PSSheetSymbol(@"square.and.arrow.up"), NO, ^{ [weakSelf chooseExport]; }),
+    PSSheetTextButton(@"Import", PSSheetSymbol(@"square.and.arrow.down"), YES, ^{ [weakSelf pickProfiles]; }),
   ]];
   bar.distribution = UIStackViewDistributionFillEqually;
   bar.spacing = 12;
@@ -2425,13 +2461,14 @@ static int PSCopyStatus(int what, int stage, copyfile_state_t state, const char*
         forControlEvents:UIControlEventTouchUpInside];
     // With a controller the whole card is what is highlighted: A selects it, Y deletes it.
     UIButton* remove = PSSecondaryButton(@"Delete");
-    [remove setImage:PSPadIcon(PSPadY, 26) forState:UIControlStateNormal];
+    __weak UIButton* weakRemove = remove;
+    PSPadKeepIcon(remove, ^{ [weakRemove setImage:PSPadIcon(PSPadY, 19) forState:UIControlStateNormal]; });
     UIColor* red = UIColor.systemRedColor;  // (as behind the bin a swipe shows)
     remove.tintColor = red;
     [remove setTitleColor:red forState:UIControlStateNormal];
     [remove setTitleColor:[red colorWithAlphaComponent:0.5] forState:UIControlStateHighlighted];
-    remove.imageEdgeInsets = UIEdgeInsetsMake(0, -3, 0, 3);
-    remove.titleEdgeInsets = UIEdgeInsetsMake(0, 3, 0, -3);
+    remove.imageEdgeInsets = UIEdgeInsetsMake(0, -4, 0, 4);
+    remove.titleEdgeInsets = UIEdgeInsetsMake(0, 4, 0, -4);
     remove.hidden = YES;
     [remove addAction:[UIAction actionWithHandler:^(UIAction*) { [weakSelf confirmDelete:*who]; }]
         forControlEvents:UIControlEventTouchUpInside];

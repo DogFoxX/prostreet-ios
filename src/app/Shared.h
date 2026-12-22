@@ -23,6 +23,14 @@ UIStackView* PSOverlayOpacityControl(void (^changed)(void));
 // A bundled icons/<name>.svg drawn into a template image `size` points square
 // (tint it), centred; nil if it isn't there. Half-clear parts (opacity) stay so.
 UIImage* PSSvgImage(NSString* name, CGFloat size);
+// The same `height` points high and as wide as its shape (a 32x24 icon is 4/3 as wide).
+UIImage* PSSvgImageOfHeight(NSString* name, CGFloat height);
+// One of the system's own icons (SF Symbols), `size` as a font's: takes the tint.
+UIImage* PSSymbol(NSString* name, CGFloat size, UIImageSymbolWeight weight);
+// The system's glyph for a control of the connected controller (Xbox's or PlayStation's), always
+// white. `control`: remap.h's ids ("a", "lb", "rs-up", "view" ...) and "menu". Nil if it has none:
+// show its name then. An icon that stays on screen: set it in PSPadKeepIcon (PadNav.h).
+UIImage* PSPadGlyph(NSString* control, CGFloat size);
 
 // ---- Paths (everything lives in the app's root = Documents, visible in Files) ----
 NSString* PSRoot();
@@ -162,6 +170,11 @@ typedef struct {
 @property(nonatomic) double gyroDeadzone;  // degrees each way from straight that don't steer: 0.5..2, steps of 0.5
 @property(nonatomic) double gyroCenter;
 @property(nonatomic) BOOL gyroCalibrated;
+// Remapped driving controls (Controls tab, "Remap Controls"; src/runtime/remap.h): each driving
+// action's id to its control's id ("" unbound), for every action. The game's controller must be
+// set to Configuration 1: the actions are given to the game on its Configuration 1 controls.
+@property(nonatomic, copy) NSDictionary<NSString*, NSString*>* driveBinds;
++ (NSDictionary<NSString*, NSString*>*)defaultDriveBinds;
 + (instancetype)shared;
 + (NSArray<NSString*>*)antiAliasingModes;
 + (NSArray<NSString*>*)anisotropicFilterings;

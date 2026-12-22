@@ -19,6 +19,7 @@
 #include "profile.h"
 #include "threads.h"
 #include "gyro.h"
+#include "remap.h"
 #include "touch_ui.h"
 
 namespace fs = std::filesystem;
@@ -329,7 +330,9 @@ constexpr uint32_t ERROR_EMPTY_ = 4306;
 rt::PadState Pad(uint32_t user) {
   rt::PadProvider p = g_padProvider.load();
   if (user > 3) return {};
-  rt::PadState s = rt::TouchPad(user, p ? p(user) : rt::PadState{});
+  // Remapped driving controls first (in a race only), on the controller as it is: the touch UI
+  // presses the game's own buttons.
+  rt::PadState s = rt::TouchPad(user, rt::DriveRemap(user, p ? p(user) : rt::PadState{}));
   rt::GyroSteer(user, &s);  // (in a race only)
   return s;
 }

@@ -188,11 +188,17 @@ UIButton* PSSheetTextButton(NSString* title, UIImage* icon, BOOL primary, void (
 UIView* PSSheetHeaderButton(UIImage* icon, NSString* title, PSPadKey key, NSString* padTitle, void (^tapped)(void)) {
   UIButton* touch = title ? PSSheetTextButton(title, icon, NO, tapped)
                           : PSSheetIconButton(icon, key == PSPadB ? @"Close" : padTitle, tapped);
-  UIButton* pad = PSSheetTextButton(padTitle, PSPadIcon(key, 26), NO, tapped);
-  UIButtonConfiguration* c = pad.configuration;  // (the icon has room around it already)
-  c.imagePadding = 4;
-  c.contentInsets = NSDirectionalEdgeInsetsMake(0, 10, 0, 16);
+  UIButton* pad = PSSheetTextButton(padTitle, PSPadIcon(key, 19), NO, tapped);
+  UIButtonConfiguration* c = pad.configuration;
+  c.imagePadding = 7;
+  c.contentInsets = NSDirectionalEdgeInsetsMake(0, 13, 0, 16);
   pad.configuration = c;
+  __weak UIButton* weakPad = pad;
+  PSPadKeepIcon(pad, ^{
+    UIButtonConfiguration* now = weakPad.configuration;
+    now.image = PSPadIcon(key, 19);
+    weakPad.configuration = now;
+  });
   pad.padKey = key;
   UIView* both = [[PSPadSwap alloc] initWithTouch:touch pad:pad];
   both.padSkip = YES;

@@ -19,8 +19,103 @@ BOOL PSPadConnected(void) {
   return NO;
 }
 
+#pragma mark - Xbox or PlayStation
+
+NSNotificationName const PSPadStyleChanged = @"PSPadStyleChanged";
+
+static GCController* CurrentPad() {
+  GCController* now = GCController.current;
+  if (now.extendedGamepad) return now;
+  for (GCController* c in GCController.controllers)
+    if (c.extendedGamepad) return c;
+  return nil;
+}
+
+BOOL PSPadIsPlayStation(void) {
+  GCController* c = CurrentPad();
+  GCExtendedGamepad* g = c.extendedGamepad;
+  if (!g) return NO;
+  if ([g isKindOfClass:GCDualSenseGamepad.class] || [g isKindOfClass:GCDualShockGamepad.class]) return YES;
+  if ([c.productCategory hasPrefix:@"DualSense"] || [c.productCategory hasPrefix:@"DualShock"]) return YES;
+  // Others with PlayStation's buttons (phone grips made for it): their A has a cross on it.
+  return [g.buttonA.unmappedSfSymbolsName hasPrefix:@"xmark"];
+}
+
+NSString* PSPadSystemSymbol(NSString* control) {
+  GCExtendedGamepad* g = CurrentPad().extendedGamepad;
+  NSString *view = g.buttonOptions.unmappedSfSymbolsName, *menu = g.buttonMenu.unmappedSfSymbolsName;
+  if (view && menu && [view isEqualToString:menu]) return nil;
+  return [control isEqualToString:@"view"] ? view : [control isEqualToString:@"menu"] ? menu : nil;
+}
+
+NSString* PSPadPlayStationTitle(NSString* control) {
+  if (!control.length || !PSPadIsPlayStation()) return nil;
+  if ([control isEqualToString:@"view"])
+    return [CurrentPad().productCategory hasPrefix:@"DualShock"] ? @"Share" : @"Create";
+  static NSDictionary<NSString*, NSString*>* names = @{
+    @"a" : @"Cross", @"b" : @"Circle", @"x" : @"Square", @"y" : @"Triangle",
+    @"lb" : @"L1", @"rb" : @"R1", @"lt" : @"L2", @"rt" : @"R2", @"l3" : @"L3", @"r3" : @"R3",
+    @"menu" : @"Options",
+  };
+  return names[control];
+}
+
+// One for the app: says so when the controller in use has other icons than the one before.
+@interface PSPadStyleWatch : NSObject
+@end
+@implementation PSPadStyleWatch {
+  NSString* _was;
+}
++ (void)begin {
+  static PSPadStyleWatch* one;  // (main thread only)
+  if (!one) one = [PSPadStyleWatch new];
+}
+- (instancetype)init {
+  if ((self = [super init])) {
+    _was = [self style];
+    for (NSNotificationName n in @[ GCControllerDidConnectNotification, GCControllerDidDisconnectNotification,
+                                    GCControllerDidBecomeCurrentNotification ])
+      [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(changed) name:n object:nil];
+  }
+  return self;
+}
+- (NSString*)style {
+  if (!PSPadIsPlayStation()) return @"Xbox";
+  return [NSString stringWithFormat:@"PlayStation, %@: %@, %@: %@", PSPadPlayStationTitle(@"view"),
+                                    PSPadSystemSymbol(@"view") ?: @"no icon", PSPadPlayStationTitle(@"menu"),
+                                    PSPadSystemSymbol(@"menu") ?: @"no icon"];
+}
+- (void)changed {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    NSString* now = [self style];
+    if ([now isEqualToString:self->_was]) return;
+    self->_was = now;
+    PS_INFO("input", "controller icons: %s", now.UTF8String);
+    [NSNotificationCenter.defaultCenter postNotificationName:PSPadStyleChanged object:nil];
+  });
+}
+@end
+
+@interface PSPadIconKeeper : NSObject
+@property(nonatomic, copy) void (^set)(void);
+@end
+@implementation PSPadIconKeeper
+- (void)changed { self.set(); }
+@end
+
+void PSPadKeepIcon(NSObject* owner, void (^set)(void)) {
+  static char key;
+  [PSPadStyleWatch begin];
+  PSPadIconKeeper* k = [PSPadIconKeeper new];
+  k.set = set;
+  [NSNotificationCenter.defaultCenter addObserver:k selector:@selector(changed) name:PSPadStyleChanged object:nil];
+  objc_setAssociatedObject(owner, &key, k, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  set();
+}
+
 UIImage* PSPadIcon(PSPadKey key, CGFloat size) {
-  return PSSvgImage([NSString stringWithFormat:@"xbox-%ld", (long)key], size);
+  static NSArray<NSString*>* ids = @[ @"a", @"b", @"x", @"y", @"lb", @"rb" ];
+  return PSPadGlyph(ids[key - PSPadA], size);
 }
 
 @implementation UIView (PSPad)
@@ -537,7 +632,7 @@ CGRect Outline(UIView* v, UIView* __strong* on, CGFloat* radius) {
 
   UIViewController* front = _root;
   while (front.presentedViewController) front = front.presentedViewController;
-  if (_blocked || front.isBeingPresented || front.isBeingDismissed) {
+  if (_blocked || front.isBeingPresented || front.isBeingDismissed || [front conformsToProtocol:@protocol(PSPadOwnInput)]) {
     [_ring removeFromSuperview];
     return;
   }

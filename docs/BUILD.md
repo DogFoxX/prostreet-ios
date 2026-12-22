@@ -80,7 +80,7 @@ The app's version is in `version.yml` at the project root:
 version: 0.1.0
 ```
 
-It must be one to three numbers separated by dots. `--version` overrides it for one build.
+It must be one to three numbers separated by dots, with `-1`, `-2` ... after them for a test build (`0.1.3-1`). `--version` overrides it for one build.
 
 ## 6. Build
 

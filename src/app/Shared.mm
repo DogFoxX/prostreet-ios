@@ -9,6 +9,7 @@
 #include <algorithm>
 
 #include "../core/log.h"
+#include "../runtime/remap.h"
 
 // What @available calls for versions newer than the one the app is built for. It is
 // part of clang's runtime library for iOS, which isn't there when building on Windows.
@@ -339,6 +340,15 @@ NSString* PSPlayTime(int64_t s) {
         s.gyroCenter = std::clamp([d[@"gyroCenter"] doubleValue], -90.0, 90.0);
         s.gyroCalibrated = YES;
       }
+      if ([d[@"driveBinds"] isKindOfClass:NSDictionary.class]) {
+        NSMutableDictionary* binds = [PSSettings.defaultDriveBinds mutableCopy];
+        NSMutableSet* known = [NSMutableSet set];
+        for (const rt::DriveControlInfo& c : rt::kDriveControls) [known addObject:@(c.id)];
+        NSDictionary* saved = d[@"driveBinds"];
+        for (NSString* action in binds.allKeys)
+          if ([known containsObject:saved[action]]) binds[action] = saved[action];
+        s.driveBinds = binds;
+      }
     } else {
       [s save];
     }
@@ -401,6 +411,7 @@ NSString* PSPlayTime(int64_t s) {
   self.gyroDeadzone = 0.5;
   self.gyroCenter = 0;
   self.gyroCalibrated = NO;
+  self.driveBinds = PSSettings.defaultDriveBinds;
 }
 
 - (void)resetToDefaults {
@@ -461,9 +472,16 @@ NSString* PSPlayTime(int64_t s) {
     @"gyroDeadzone" : @(self.gyroDeadzone),
     @"gyroCenter" : @(self.gyroCenter),
     @"gyroCalibrated" : @(self.gyroCalibrated),
+    @"driveBinds" : self.driveBinds,
   } mutableCopy];
   if (self.overlayMoved)
     d[@"performanceOverlayPosition"] = @{@"x" : @(round(self.overlayOrigin.x)), @"y" : @(round(self.overlayOrigin.y))};
+  return d;
+}
+
++ (NSDictionary<NSString*, NSString*>*)defaultDriveBinds {
+  NSMutableDictionary* d = [NSMutableDictionary dictionary];
+  for (const rt::DriveActionInfo& a : rt::kDriveActions) d[@(a.id)] = @(rt::kDriveControls[size_t(a.config1)].id);
   return d;
 }
 
@@ -702,7 +720,8 @@ static CGFloat SvgOpacity(NSString* tag) {
   return v ? v.doubleValue : 1;
 }
 
-UIImage* PSSvgImage(NSString* name, CGFloat size) {
+// <path> and <rect> (rounded with rx or ry) are drawn; <g> only gives its opacity.
+static UIImage* SvgImage(NSString* name, CGFloat height, bool square) {
   NSString* path = [NSBundle.mainBundle pathForResource:name ofType:@"svg"];
   NSString* svg = path ? [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] : nil;
   if (!svg) return nil;
@@ -710,7 +729,7 @@ UIImage* PSSvgImage(NSString* name, CGFloat size) {
   NSMutableArray<UIBezierPath*>* paths = [NSMutableArray array];
   NSMutableArray<NSNumber*>* alphas = [NSMutableArray array];
   NSMutableArray<NSNumber*>* groups = [NSMutableArray array];  // the open <g>'s opacities
-  NSRegularExpression* tags = [NSRegularExpression regularExpressionWithPattern:@"</?(svg|path|g)\\b[^>]*>" options:0 error:nil];
+  NSRegularExpression* tags = [NSRegularExpression regularExpressionWithPattern:@"</?(svg|path|rect|g)\\b[^>]*>" options:0 error:nil];
   for (NSTextCheckingResult* m in [tags matchesInString:svg options:0 range:NSMakeRange(0, svg.length)]) {
     NSString* tag = [svg substringWithRange:m.range];
     if ([tag hasPrefix:@"<svg"]) {
@@ -728,19 +747,29 @@ UIImage* PSSvgImage(NSString* name, CGFloat size) {
       [groups addObject:@(alpha)];
       continue;
     }
-    NSString* d = SvgAttr(tag, @"d");
-    if (!d) continue;
-    UIBezierPath* p = SvgPath(d);
+    UIBezierPath* p;
+    if ([tag hasPrefix:@"<rect"]) {
+      const CGRect r = CGRectMake(SvgAttr(tag, @"x").doubleValue, SvgAttr(tag, @"y").doubleValue,
+                                  SvgAttr(tag, @"width").doubleValue, SvgAttr(tag, @"height").doubleValue);
+      if (r.size.width <= 0 || r.size.height <= 0) continue;
+      const CGFloat radius = (SvgAttr(tag, @"rx") ?: SvgAttr(tag, @"ry")).doubleValue;
+      p = radius > 0 ? [UIBezierPath bezierPathWithRoundedRect:r cornerRadius:radius] : [UIBezierPath bezierPathWithRect:r];
+    } else {
+      NSString* d = SvgAttr(tag, @"d");
+      if (!d) continue;
+      p = SvgPath(d);
+    }
     p.usesEvenOddFillRule = [SvgAttr(tag, @"fill-rule") isEqualToString:@"evenodd"];
     [paths addObject:p];
     [alphas addObject:@(alpha)];
   }
   if (!paths.count || box.size.width <= 0 || box.size.height <= 0) return nil;
-  UIGraphicsImageRenderer* r = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(size, size)];
+  const CGSize size = CGSizeMake(square ? height : height * box.size.width / box.size.height, height);
+  UIGraphicsImageRenderer* r = [[UIGraphicsImageRenderer alloc] initWithSize:size];
   UIImage* img = [r imageWithActions:^(UIGraphicsImageRendererContext* ctx) {
     CGContextRef c = ctx.CGContext;
-    CGFloat s = std::min(size / box.size.width, size / box.size.height);
-    CGContextTranslateCTM(c, (size - box.size.width * s) / 2, (size - box.size.height * s) / 2);
+    CGFloat s = std::min(size.width / box.size.width, size.height / box.size.height);
+    CGContextTranslateCTM(c, (size.width - box.size.width * s) / 2, (size.height - box.size.height * s) / 2);
     CGContextScaleCTM(c, s, s);
     CGContextTranslateCTM(c, -box.origin.x, -box.origin.y);
     for (NSUInteger i = 0; i < paths.count; i++) {
@@ -749,4 +778,65 @@ UIImage* PSSvgImage(NSString* name, CGFloat size) {
     }
   }];
   return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
+UIImage* PSSvgImage(NSString* name, CGFloat size) { return SvgImage(name, size, true); }
+UIImage* PSSvgImageOfHeight(NSString* name, CGFloat height) { return SvgImage(name, height, false); }
+
+UIImage* PSSymbol(NSString* name, CGFloat size, UIImageSymbolWeight weight) {
+  UIImage* i = [UIImage systemImageNamed:name
+                       withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:size weight:weight]];
+  if (!i) PS_LOG("app", "error: the system has no icon '%s'", name.UTF8String);
+  return i;
+}
+
+UIImage* PSPadGlyph(NSString* control, CGFloat size) {
+  static NSDictionary<NSString*, NSString*>* names = @{
+    @"a" : @"a.circle.fill",
+    @"b" : @"b.circle.fill",
+    @"x" : @"x.circle.fill",
+    @"y" : @"y.circle.fill",
+    @"lb" : @"lb.button.roundedbottom.horizontal.fill",
+    @"rb" : @"rb.button.roundedbottom.horizontal.fill",
+    @"lt" : @"lt.button.roundedtop.horizontal.fill",
+    @"rt" : @"rt.button.roundedtop.horizontal.fill",
+    @"view" : @"rectangle.fill.on.rectangle.fill.circle.fill",
+    @"menu" : @"line.3.horizontal.circle.fill",
+    @"l3" : @"l.joystick.press.down.fill",
+    @"r3" : @"r.joystick.press.down.fill",
+    @"dpad-up" : @"dpad.up.filled",
+    @"dpad-down" : @"dpad.down.filled",
+    @"dpad-left" : @"dpad.left.filled",
+    @"dpad-right" : @"dpad.right.filled",
+    @"rs-up" : @"r.joystick.tilt.up.fill",
+    @"rs-down" : @"r.joystick.tilt.down.fill",
+    @"rs-left" : @"r.joystick.tilt.left.fill",
+    @"rs-right" : @"r.joystick.tilt.right.fill",
+  };
+  static NSDictionary<NSString*, NSString*>* playStation = @{
+    @"a" : @"xmark.circle.fill",
+    @"b" : @"circle.circle.fill",
+    @"x" : @"square.circle.fill",
+    @"y" : @"triangle.circle.fill",
+    @"lb" : @"l1.button.roundedbottom.horizontal.fill",
+    @"rb" : @"r1.button.roundedbottom.horizontal.fill",
+    @"lt" : @"l2.button.roundedtop.horizontal.fill",
+    @"rt" : @"r2.button.roundedtop.horizontal.fill",
+    @"l3" : @"l3.button.angledbottom.horizontal.left.fill",
+    @"r3" : @"r3.button.angledbottom.horizontal.right.fill",
+  };
+  if (!control.length) return nil;
+  NSString* name = names[control];
+  if (PSPadIsPlayStation()) {
+    if ([control isEqualToString:@"view"] || [control isEqualToString:@"menu"]) {
+      name = PSPadSystemSymbol(control);
+      NSString* filled = [name stringByAppendingString:@".fill"];
+      if (filled && [UIImage systemImageNamed:filled]) name = filled;  // (as the others)
+    } else {
+      name = playStation[control] ?: name;
+    }
+  }
+  if (!name) return nil;
+  return [PSSymbol(name, size, UIImageSymbolWeightRegular) imageWithTintColor:UIColor.whiteColor
+                                                                renderingMode:UIImageRenderingModeAlwaysOriginal];
 }
