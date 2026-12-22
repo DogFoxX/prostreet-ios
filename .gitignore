@@ -19,6 +19,7 @@ docs/DESIGN.md
 docs/MILESTONES.md
 docs/SAVES.md
 docs/XENOS_REFERENCE.md
+docs/TOUCH_CONTROLS_DESIGN.md
 
 # Development tools not needed to build the IPA (the desktop host and its probes)
 tests/
@@ -35,3 +36,5 @@ version.json
 # Made by tools/recomp.py
 recomp/.prostreet.gen.toml
 recomp/code_pointers.txt
+
+screenshots/
