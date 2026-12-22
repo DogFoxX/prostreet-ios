@@ -15,6 +15,7 @@
 #include "pause.h"
 #include "rt.h"
 #include "threads.h"
+#include "touch_drive.h"
 #include "touch_ui.h"
 
 namespace rt {
@@ -54,6 +55,7 @@ void Shutdown(const std::function<void()>& releaseRenderer) {
   FilesReset();
   LoaderReset();
   TouchReset();
+  TouchDriveReset();
   MemoryShutdown();
   g_stopping = false;
   PS_LOG("rt", "stop: game session ended, guest memory released");

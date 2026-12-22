@@ -332,14 +332,16 @@ NSString* PSPlayTime(int64_t s) {
         s.customBattery20Cap = [d[@"customBattery20Cap"] integerValue];
       if ([@[ @"off", @"normal", @"debug" ] containsObject:d[@"logLevel"]]) s.logLevel = d[@"logLevel"];
       if ([d[@"gyroSteering"] isKindOfClass:NSNumber.class]) s.gyroSteering = [d[@"gyroSteering"] boolValue];
-      if ([d[@"gyroMaxRotation"] isKindOfClass:NSNumber.class])
-        s.gyroMaxRotation = std::clamp<NSInteger>(lround([d[@"gyroMaxRotation"] doubleValue] / 45) * 45, 45, 1080);
+      if ([PSSettings.gyroRotations containsObject:d[@"gyroMaxRotation"]])  // (up to 0.1.2: 45..1080, gone)
+        s.gyroMaxRotation = [d[@"gyroMaxRotation"] integerValue];
       if ([d[@"gyroDeadzone"] isKindOfClass:NSNumber.class])
-        s.gyroDeadzone = std::clamp(round([d[@"gyroDeadzone"] doubleValue] * 2) / 2, 0.5, 2.0);
-      if ([d[@"gyroCenter"] isKindOfClass:NSNumber.class] && [d[@"gyroCalibrated"] boolValue]) {
-        s.gyroCenter = std::clamp([d[@"gyroCenter"] doubleValue], -90.0, 90.0);
-        s.gyroCalibrated = YES;
-      }
+        s.gyroDeadzone = std::clamp(round([d[@"gyroDeadzone"] doubleValue] * 10) / 10, 0.0, 2.0);
+      if ([d[@"gyroRollOverlay"] isKindOfClass:NSNumber.class]) s.gyroRollOverlay = [d[@"gyroRollOverlay"] boolValue];
+      if ([PSSettings.touchSteerings containsObject:d[@"touchSteering"]]) s.touchSteering = d[@"touchSteering"];
+      if ([d[@"phoneVibration"] isKindOfClass:NSNumber.class]) s.phoneVibration = [d[@"phoneVibration"] boolValue];
+      if ([d[@"dragLaunchControl"] isKindOfClass:NSNumber.class]) s.dragLaunchControl = [d[@"dragLaunchControl"] boolValue];
+      if ([d[@"touchOpacity"] isKindOfClass:NSNumber.class])
+        s.touchOpacity = std::clamp<NSInteger>(lround([d[@"touchOpacity"] doubleValue] / 5) * 5, 10, 100);
       if ([d[@"driveBinds"] isKindOfClass:NSDictionary.class]) {
         NSMutableDictionary* binds = [PSSettings.defaultDriveBinds mutableCopy];
         NSMutableSet* known = [NSMutableSet set];
@@ -408,9 +410,12 @@ NSString* PSPlayTime(int64_t s) {
   self.rightStickDeadzone = @"default";
   self.gyroSteering = NO;
   self.gyroMaxRotation = 45;
-  self.gyroDeadzone = 0.5;
-  self.gyroCenter = 0;
-  self.gyroCalibrated = NO;
+  self.gyroDeadzone = 0.2;
+  self.gyroRollOverlay = YES;
+  self.touchSteering = @"buttons";
+  self.phoneVibration = YES;
+  self.dragLaunchControl = YES;
+  self.touchOpacity = 75;
   self.driveBinds = PSSettings.defaultDriveBinds;
 }
 
@@ -470,8 +475,11 @@ NSString* PSPlayTime(int64_t s) {
     @"gyroSteering" : @(self.gyroSteering),
     @"gyroMaxRotation" : @(self.gyroMaxRotation),
     @"gyroDeadzone" : @(self.gyroDeadzone),
-    @"gyroCenter" : @(self.gyroCenter),
-    @"gyroCalibrated" : @(self.gyroCalibrated),
+    @"gyroRollOverlay" : @(self.gyroRollOverlay),
+    @"touchSteering" : self.touchSteering,
+    @"phoneVibration" : @(self.phoneVibration),
+    @"dragLaunchControl" : @(self.dragLaunchControl),
+    @"touchOpacity" : @(self.touchOpacity),
     @"driveBinds" : self.driveBinds,
   } mutableCopy];
   if (self.overlayMoved)
@@ -555,6 +563,9 @@ NSString* PSPlayTime(int64_t s) {
   NSDictionary* factors = @{@"native" : @1.0, @"quality" : @1.5, @"balanced" : @1.7, @"performance" : @2.0, @"ultra" : @3.0};
   return std::max(25.0, full / [factors[self.upscalingTarget] ?: @1.0 doubleValue]);
 }
++ (NSArray<NSNumber*>*)gyroRotations { return @[ @25, @35, @45 ]; }
++ (NSArray<NSString*>*)touchSteerings { return @[ @"buttons", @"analogue" ]; }
++ (NSString*)touchSteeringName:(NSString*)mode { return [mode isEqualToString:@"analogue"] ? @"Analogue" : @"Buttons"; }
 + (NSArray<NSString*>*)deadzones {
   NSMutableArray* a = [@[ @"default", @"off" ] mutableCopy];
   for (int p = 5; p <= 50; p += 5) [a addObject:[NSString stringWithFormat:@"%d", p]];

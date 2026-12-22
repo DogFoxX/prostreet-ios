@@ -20,6 +20,7 @@
 #include "threads.h"
 #include "gyro.h"
 #include "remap.h"
+#include "touch_drive.h"
 #include "touch_ui.h"
 
 namespace fs = std::filesystem;
@@ -332,8 +333,11 @@ rt::PadState Pad(uint32_t user) {
   if (user > 3) return {};
   // Remapped driving controls first (in a race only), on the controller as it is: the touch UI
   // presses the game's own buttons.
-  rt::PadState s = rt::TouchPad(user, rt::DriveRemap(user, p ? p(user) : rt::PadState{}));
-  rt::GyroSteer(user, &s);  // (in a race only)
+  const rt::PadState real = p ? p(user) : rt::PadState{};
+  rt::NoteController(user, real);
+  rt::PadState s = rt::TouchPad(user, rt::DriveRemap(user, real));
+  rt::TouchDrive(user, &s);  // (these two in a race only)
+  rt::GyroSteer(user, &s);
   return s;
 }
 // User 0xFF means "any controller": the first connected one.

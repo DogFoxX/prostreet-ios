@@ -105,6 +105,7 @@ constexpr auto kTapLasts = std::chrono::milliseconds(700);  // (not done later, 
 std::atomic<uint32_t> g_buttons{0};         // pressed for a prompt
 std::atomic<int64_t> g_pressedAt{0};
 std::atomic<uint32_t> g_pressReads{0};
+std::atomic<bool> g_tapped{false};          // with a controller: a tap was the last thing done, not one of its buttons
 std::atomic<bool> g_ownPad{false};          // no controller connected: taps have one of their own
 
 // The game's keyboard: what the game thread found (g_mu), and what the app wants done.
@@ -478,6 +479,7 @@ void SetSlider(uint32_t page, uint32_t bar) {
 namespace rt {
 void TouchTap(double x, double y, double w, double h) {
   if (!(w > 0) || !(h > 0)) return;
+  NoteTap();
   const double unit = std::max(kWidth / w, kHeight / h);  // (the picture's fit: bars beside or above it)
   std::lock_guard<std::mutex> l(g_mu);
   if (g_taps.size() < 4) g_taps.push_back({{float((x - w / 2) * unit), float((y - h / 2) * unit)}, Clock::now()});
@@ -516,6 +518,30 @@ void KeyboardCancel() {
   g_keyboardCancel = g_keyboard.open;
 }
 
+bool PlayedByTouch() {
+#ifndef __APPLE__
+  // Desktop tests: PS_TOUCH_PLAY: as if by touch, with the host's scripted controller there.
+  static const bool always = getenv("PS_TOUCH_PLAY") != nullptr;
+  if (always) return true;
+#endif
+  return g_ownPad.load(std::memory_order_relaxed) || g_tapped.load(std::memory_order_relaxed);
+}
+
+void NoteTap() { g_tapped = true; }
+
+void NoteController(uint32_t user, const PadState& pad) {
+  if (user != 0) return;
+  // (only what is newly pressed counts, not what is held through a tap; triggers from XInput's own 30 on)
+  static std::atomic<uint32_t> before{0};
+  static std::atomic<bool> there{false};
+  const uint32_t held = !pad.connected ? 0
+                                       : pad.buttons | (pad.leftTrigger > 30 ? 1u << 16 : 0) | (pad.rightTrigger > 30 ? 1u << 17 : 0);
+  const uint32_t was = before.exchange(held);
+  const bool connects = pad.connected && !there.exchange(pad.connected);
+  if (!pad.connected) there = false;
+  if (connects || held & ~was) g_tapped = false;
+}
+
 bool Driving() { return g_driving.load(std::memory_order_relaxed); }
 
 void TouchReset() {
@@ -525,7 +551,7 @@ void TouchReset() {
   g_keyboardDone = g_keyboardCancel = false;
   g_taps.clear();
   g_buttons = 0;
-  g_ownPad = false;
+  g_ownPad = g_tapped = false;
   g_step = Step::None;
   g_inUpdate = false;
 }

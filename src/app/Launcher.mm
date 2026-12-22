@@ -1,3 +1,4 @@
+#import <CoreHaptics/CoreHaptics.h>
 #import <GameController/GameController.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
@@ -1103,6 +1104,7 @@ static NSString* PSCash(int64_t cash) {
                                  enabled:nil
                                   onPick:^(NSString* v) {
                                     st.fpsCounterPosition = v;
+                                    st.overlayMoved = NO;  // (dragged elsewhere before: it goes there now)
                                     [st save];
                                   }]];
   [s addArrangedSubview:[self divider]];
@@ -1293,6 +1295,7 @@ static NSString* PSCash(int64_t cash) {
                                   [st save];
                                 }]];
   [self gyroSettings:page];
+  [self touchSettings:page];
 }
 
 // "Remap Controls": a row that opens its sheet (Remap.h).
@@ -1327,8 +1330,8 @@ static NSString* PSCash(int64_t cash) {
   return row;
 }
 
-// "Gyro Settings": steering with the phone turned like a wheel (Gyro.h). Max. Rotation, Deadzone and
-// Calibration only show while it is on, as Rumble strength does.
+// "Gyro Settings": steering with the phone turned like a wheel (Gyro.h). The rest only shows while
+// it is on, as Rumble strength does. The in-game menu has the same (Controls > Gyro Settings).
 - (void)gyroSettings:(UIStackView*)page {
   PSSettings* st = PSSettings.shared;
   UIStackView* s = [self card:@"Gyro Settings" in:page];
@@ -1343,35 +1346,37 @@ static NSString* PSCash(int64_t cash) {
   [s addArrangedSubview:enable];
   if (!st.gyroSteering || !has) return;
   [s addArrangedSubview:[self divider]];
-  [s addArrangedSubview:[self gyroSlider:@"Max. Rotation"
-                                    help:@"How far the phone turns to full steering lock"
-                                     min:45
-                                     max:1080
-                                    step:45
-                                   value:double(st.gyroMaxRotation)
-                                  format:@"%.0f°"
-                                  change:^(double v) { st.gyroMaxRotation = lround(v); }]];
+  NSMutableArray<NSString*>* values = [NSMutableArray array];
+  NSMutableArray<NSString*>* names = [NSMutableArray array];
+  for (NSNumber* n in PSSettings.gyroRotations) {
+    [values addObject:n.stringValue];
+    [names addObject:[n.stringValue stringByAppendingString:@"°"]];
+  }
+  PSMenuButton* rotation = [self dropdown:@"Max. Rotation"
+                                   values:values
+                                    names:names
+                                 selected:[NSString stringWithFormat:@"%ld", (long)st.gyroMaxRotation]
+                                  enabled:nil
+                                   onPick:^(NSString* v) {
+                                     st.gyroMaxRotation = v.integerValue;
+                                     [st save];
+                                   }];
+  [rotation addHelp:PSHelp(@"How far the phone turns to full steering lock")];
+  [s addArrangedSubview:rotation];
   [s addArrangedSubview:[self divider]];
   [s addArrangedSubview:[self gyroSlider:@"Deadzone"
                                     help:@"How far the phone turns from straight before it steers"
-                                     min:0.5
+                                     min:0
                                      max:2
-                                    step:0.5
+                                    step:0.1
                                    value:st.gyroDeadzone
                                   format:@"%.1f°"
                                   change:^(double v) { st.gyroDeadzone = v; }]];
   [s addArrangedSubview:[self divider]];
-
-  UILabel* t = PSBody(@"Calibration");
-  t.font = [UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
-  UIButton* calibrate = PSPrimaryButton(@"Calibrate");
-  [calibrate addTarget:self action:@selector(calibrateGyro) forControlEvents:UIControlEventTouchUpInside];
-  [calibrate setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-  [calibrate setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-  UIStackView* row = [[UIStackView alloc] initWithArrangedSubviews:@[ t, calibrate ]];
-  row.alignment = UIStackViewAlignmentCenter;
-  row.spacing = 12;
-  [s addArrangedSubview:row];
+  [s addArrangedSubview:[self toggle:@"Roll Overlay"
+                                help:@"Shows how far your phone is turned, in a race"
+                                  on:st.gyroRollOverlay
+                              action:@selector(gyroOverlayChanged:)]];
 }
 
 // "<title> <value>", the help text and the slider in steps of `step`; saved when let go.
@@ -1412,16 +1417,68 @@ static NSString* PSCash(int64_t cash) {
   return v;
 }
 
+// "Touch Controls": driving with the fingers, without a controller (TouchDrive.h).
+- (void)touchSettings:(UIStackView*)page {
+  PSSettings* st = PSSettings.shared;
+  UIStackView* s = [self card:@"Touch Controls" in:page];
+  NSArray<NSString*>* modes = PSSettings.touchSteerings;
+  PSMenuButton* mode = [self dropdown:@"Steering Mode"
+                               values:modes
+                                names:[self names:modes with:^(NSString* v) { return [PSSettings touchSteeringName:v]; }]
+                             selected:st.touchSteering
+                              enabled:nil
+                               onPick:^(NSString* v) {
+                                 st.touchSteering = v;
+                                 [st save];
+                               }];
+  [mode addHelp:PSHelp(@"Touch controls show in a race when no controller is connected, or when you tap the screen. Set "
+                       @"in-game controls to Configuration 1")];
+  [s addArrangedSubview:mode];
+  [s addArrangedSubview:[self divider]];
+  [s addArrangedSubview:[self gyroSlider:@"Opacity"
+                                    help:@"How solid the touch controls look. For the speedometer, only its background changes"
+                                     min:10
+                                     max:100
+                                    step:5
+                                   value:st.touchOpacity
+                                  format:@"%.0f%%"
+                                  change:^(double v) { st.touchOpacity = lround(v); }]];
+  [s addArrangedSubview:[self divider]];
+  const BOOL haptics = CHHapticEngine.capabilitiesForHardware.supportsHaptics;
+  UIView* vibration = [self toggle:@"Phone Vibration"
+                              help:haptics ? @"Vibrates your phone where a controller would rumble"
+                                           : @"This device has no haptics"
+                                on:st.phoneVibration && haptics
+                            action:@selector(phoneVibrationChanged:)];
+  if (!haptics) [self grey:vibration];
+  [s addArrangedSubview:vibration];
+  [s addArrangedSubview:[self divider]];
+  [s addArrangedSubview:[self toggle:@"Drag Launch Control"
+                                help:@"Keeps the RPM in the green range while you hold the accelerator before a drag "
+                                     @"race. Shift up to launch"
+                                  on:st.dragLaunchControl
+                              action:@selector(launchControlChanged:)]];
+}
+
+- (void)launchControlChanged:(UISwitch*)sw {
+  PSSettings.shared.dragLaunchControl = sw.on;
+  [PSSettings.shared save];
+}
+
+- (void)phoneVibrationChanged:(UISwitch*)sw {
+  PSSettings.shared.phoneVibration = sw.on;
+  [PSSettings.shared save];
+}
+
+- (void)gyroOverlayChanged:(UISwitch*)sw {
+  PSSettings.shared.gyroRollOverlay = sw.on;
+  [PSSettings.shared save];
+}
+
 - (void)gyroChanged:(UISwitch*)sw {
   PSSettings.shared.gyroSteering = sw.on;
   [PSSettings.shared save];
   [self changeTab];
-}
-
-- (void)calibrateGyro {
-  __weak PSLauncher* weakSelf = self;
-  [PSGyroCalibration calibrate:self.view.window.windowScene.interfaceOrientation
-                          show:^(UIViewController* vc) { [weakSelf show:vc]; }];
 }
 
 - (void)buildGame:(UIStackView*)page {

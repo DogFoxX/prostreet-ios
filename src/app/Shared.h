@@ -162,14 +162,23 @@ typedef struct {
 @property(nonatomic) double rumbleStrength;  // 0..16, steps of 0.5; 1 = the game's own strength (Game.mm)
 @property(nonatomic, copy) NSString* leftStickDeadzone;
 @property(nonatomic, copy) NSString* rightStickDeadzone;
-// Gyro steering (Controls tab, "Gyro Settings"; src/app/Gyro.h). gyroMaxRotation: degrees from full
-// left to full right, 45..1080 in steps of 45. gyroCenter: where the wheel is straight, degrees the
-// phone is turned right from level in landscape; set by Calibrate (gyroCalibrated), 0 until then.
+// Gyro steering (Controls tab, "Gyro Settings"; in-game menu Controls > Gyro Settings; src/app/Gyro.h).
+// gyroMaxRotation: degrees to full lock, each way: 25, 35 or 45. gyroDeadzone: degrees each way
+// from level that don't steer, 0..2 in steps of 0.1. gyroRollOverlay: the roll line over the game in a race.
 @property(nonatomic) BOOL gyroSteering;
 @property(nonatomic) NSInteger gyroMaxRotation;
-@property(nonatomic) double gyroDeadzone;  // degrees each way from straight that don't steer: 0.5..2, steps of 0.5
-@property(nonatomic) double gyroCenter;
-@property(nonatomic) BOOL gyroCalibrated;
+@property(nonatomic) double gyroDeadzone;
+@property(nonatomic) BOOL gyroRollOverlay;
++ (NSArray<NSNumber*>*)gyroRotations;  // 25, 35, 45
+// Touch driving controls (Controls tab, "Touch Controls"; src/app/TouchDrive.h): there while a race is
+// driven without a controller. touchSteering: "buttons" (default) | "analogue". phoneVibration: the
+// game's rumble on the phone's own haptics, without a controller. dragLaunchControl: see rt::SetLaunchControl.
+@property(nonatomic, copy) NSString* touchSteering;
+@property(nonatomic) BOOL phoneVibration;
+@property(nonatomic) BOOL dragLaunchControl;
+@property(nonatomic) NSInteger touchOpacity;  // 10..100 in steps of 5: the controls (the speedometer: its background)
++ (NSArray<NSString*>*)touchSteerings;
++ (NSString*)touchSteeringName:(NSString*)mode;
 // Remapped driving controls (Controls tab, "Remap Controls"; src/runtime/remap.h): each driving
 // action's id to its control's id ("" unbound), for every action. The game's controller must be
 // set to Configuration 1: the actions are given to the game on its Configuration 1 controls.

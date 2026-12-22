@@ -9,6 +9,7 @@
 
 // FPS counter + performance overlay (Display tab settings).
 @interface PSPerfOverlay : UIView
+@property(nonatomic, weak) UIView* clearOf;  // the in-game menu's gear: at the left it goes beside it
 - (instancetype)initInView:(UIView*)host;
 - (instancetype)initInView:(UIView*)host below:(UIView*)below;  // (placed under `below`, e.g. the in-game menu)
 - (void)frameRendered:(CFTimeInterval)frameSeconds;  // one call per presented game frame

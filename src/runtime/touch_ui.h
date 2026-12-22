@@ -22,6 +22,11 @@ void TouchTap(double x, double y, double w, double h);
 // presses. Without any controller connected, the first tap connects one of its
 // own, until a real one is there (xam.cpp).
 PadState TouchPad(uint32_t user, const PadState& pad);
+// Whether the game is played by touch: with that one, or with a controller connected but the screen tapped since its
+// last button press.
+bool PlayedByTouch();
+void NoteTap();  // the screen was tapped (TouchTap does it too)
+void NoteController(uint32_t user, const PadState& pad);  // a controller as it is, at each reading
 
 // The game's on-screen keyboard (Keyboard.fng: an alias, Code Entry, names). The app puts a text
 // field of its own over it; what is typed there goes into the game's box, and Done or Cancel press

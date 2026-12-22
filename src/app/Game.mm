@@ -14,6 +14,7 @@
 #import "Gyro.h"
 #import "PadNav.h"
 #import "Shared.h"
+#import "TouchDrive.h"
 
 #include <algorithm>
 #include <atomic>
@@ -50,6 +51,7 @@ extern uint8_t* g_base;  // guest address space (runtime/memory.cpp)
 #include "../runtime/shadow.h"
 #include "../runtime/threads.h"
 #include "../runtime/title_update.h"
+#include "../runtime/touch_drive.h"
 #include "../runtime/touch_ui.h"
 
 // The cheats that are switched on (launcher's Cheats tab, in-game menu).
@@ -139,6 +141,9 @@ static UIColor* PSOverlayBackground(CGFloat opacity) {
 static const CGFloat kHeatOpacity = 0.6;     // the temperature warning's background
 // The frame rate in use and what limits it ("48", "30 (Serious Temp.)"), for the in-game menu (applyFrameRate).
 static NSString* g_frameRateShown = @"30";
+// Gyro steering's Max. Rotation and Deadzone (degrees), read at each reading; and its last steering,
+// for the roll overlay.
+static std::atomic<float> g_gyroMax{45}, g_gyroDeadzone{0.2f}, g_gyroShown{0};
 static const CGFloat kGearDimmed = 0.4;      // the gear, once the quit hint has gone
 
 static NSString* ThermalName() {
@@ -247,6 +252,7 @@ static NSString* GiB(double bytes) {
   NSString* _resolution;
   NSString* _upscaled;  // nil: upscaling is off
   NSTimer* _timer;
+  NSArray<NSLayoutConstraint*>* _counterPlace;
   BOOL _anchorRight, _dragged;
   CGPoint _want;  // dragged (or saved) origin; the shown frame is clamped on screen
   CGPoint _grab;  // while dragging: the finger's place in the panel
@@ -353,10 +359,13 @@ static NSString* GiB(double bytes) {
   }
   if (_counter) {
     UILayoutGuide* g = host.safeAreaLayoutGuide;
-    [NSLayoutConstraint activateConstraints:@[
+    _counterPlace = @[
       [_counter.topAnchor constraintEqualToAnchor:g.topAnchor constant:8],
       _anchorRight ? [_counter.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-8]
                    : [_counter.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:8],
+    ];
+    [NSLayoutConstraint activateConstraints:_counterPlace];
+    [NSLayoutConstraint activateConstraints:@[
       [_counter.widthAnchor constraintEqualToConstant:64],
       [_counter.heightAnchor constraintEqualToConstant:22],
     ]];
@@ -364,6 +373,19 @@ static NSString* GiB(double bytes) {
   [self update];
   _timer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:self selector:@selector(update) userInfo:nil repeats:YES];
   return self;
+}
+
+// The menu's gear. The counter at the left goes beside it, as far from it as the menu is, and level with its middle
+// (the overlay's panel: update).
+- (void)setClearOf:(UIView*)gear {
+  _clearOf = gear;
+  if (!_counter || _anchorRight || !gear || gear.superview != _counter.superview) return;
+  [NSLayoutConstraint deactivateConstraints:_counterPlace];
+  _counterPlace = @[
+    [_counter.leadingAnchor constraintEqualToAnchor:gear.trailingAnchor constant:8],
+    [_counter.centerYAnchor constraintEqualToAnchor:gear.centerYAnchor],
+  ];
+  [NSLayoutConstraint activateConstraints:_counterPlace];
 }
 
 // The drawn and the upscaled size (again when upscaling is changed in game).
@@ -520,6 +542,8 @@ static NSString* GiB(double bytes) {
     UIEdgeInsets safe = host.safeAreaInsets;
     f.origin.y = safe.top + 8;
     f.origin.x = _anchorRight ? host.bounds.size.width - safe.right - 8 - f.size.width : safe.left + 8;
+    UIView* gear = self.clearOf;
+    if (!_anchorRight && gear) f.origin.x = std::max(f.origin.x, CGRectGetMaxX(gear.frame) + 8);
   } else {
     f.origin = _want;
     f.origin.x = std::clamp(f.origin.x, 0.0, std::max(0.0, host.bounds.size.width - f.size.width));
@@ -645,6 +669,7 @@ static void RefreshPads() {  // (connected, disconnected, started)
 // plays the stronger of the two on the whole controller.
 @interface PSRumbleMotor : NSObject
 - (instancetype)initWithController:(GCController*)c locality:(GCHapticsLocality)loc;
+- (instancetype)initForPhone;  // the phone's own haptics (Phone Vibration)
 - (void)setLevel:(float)level;  // 0..1
 - (void)stop;
 @end
@@ -656,6 +681,7 @@ static void RefreshPads() {  // (connected, disconnected, started)
   CHHapticEngine* _engine;
   id<CHHapticPatternPlayer> _player;
   BOOL _active;
+  BOOL _phone;
   BOOL _stopped;  // the engine: by the system (the app was away, the controller slept)
   int _errors;
 }
@@ -669,10 +695,25 @@ static void LogRumbleError(const char* what, NSError* err) {
     PS_LOG("input", "rumble: no haptics engine for %s", loc.UTF8String);
     return nil;
   }
+  return [self startEngine] ? self : nil;
+}
+- (instancetype)initForPhone {
+  if (!(self = [super init])) return nil;
+  _phone = YES;
+  NSError* err = nil;
+  _engine = [[CHHapticEngine alloc] initAndReturnError:&err];
+  if (!_engine) {
+    LogRumbleError("making the phone's haptics engine", err);
+    return nil;
+  }
+  _engine.playsHapticsOnly = YES;  // (the game's sound has its own session)
+  return [self startEngine] ? self : nil;
+}
+- (BOOL)startEngine {
   NSError* err = nil;
   if (![_engine startAndReturnError:&err]) {
     LogRumbleError("starting the haptics engine", err);
-    return nil;
+    return NO;
   }
   __weak PSRumbleMotor* weak = self;
   _engine.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
@@ -682,7 +723,7 @@ static void LogRumbleError(const char* what, NSError* err) {
   _engine.resetHandler = ^{
     dispatch_async(dispatch_get_main_queue(), ^{ [weak lost]; });
   };
-  return self;
+  return YES;
 }
 // The engine and its player are gone: made again at the next rumble.
 - (void)lost {
@@ -713,14 +754,20 @@ static void LogRumbleError(const char* what, NSError* err) {
     CHHapticEvent* ev = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
                                                       parameters:@[ p ]
                                                     relativeTime:0
-                                                        duration:GCHapticDurationInfinite];
+                                                        duration:_phone ? 20 : GCHapticDurationInfinite];
     CHHapticPattern* pat = [[CHHapticPattern alloc] initWithEvents:@[ ev ] parameters:@[] error:&err];
     if (!pat) {
       _errors++;
       LogRumbleError("making the haptic pattern", err);
       return;
     }
-    _player = [_engine createPlayerWithPattern:pat error:&err];
+    if (_phone) {  // (the phone plays an event for 30 s at most: this one starts again by itself)
+      id<CHHapticAdvancedPatternPlayer> loop = [_engine createAdvancedPlayerWithPattern:pat error:&err];
+      loop.loopEnabled = YES;
+      _player = loop;
+    } else {
+      _player = [_engine createPlayerWithPattern:pat error:&err];
+    }
     if (!_player) {
       _errors++;
       LogRumbleError("making the haptic player", err);
@@ -759,6 +806,9 @@ static NSMapTable<GCController*, NSArray<PSRumbleMotor*>*>* g_rumbleMotors;
 static std::mutex g_rumbleMu;
 // A controller whose haptics didn't start: when to try again, and how often it was tried.
 static NSMapTable<GCController*, NSArray<NSNumber*>*>* g_rumbleRetry;
+static PSRumbleMotor* g_phoneMotor;  // Phone Vibration (nil: not used yet)
+static bool g_phoneRumble = false;   // the setting, on a phone that has haptics
+static int g_phoneTries = 0;
 static uint32_t g_rumbleWant[4];  // (left << 16) | right, as the game last sent
 static bool g_rumbleQueued = false;
 
@@ -771,6 +821,17 @@ static GCController* PadController(uint32_t user) {  // as PollControllers numbe
   return nil;
 }
 
+// Drag Launch Control and Phone Vibration, at the start and from the in-game menu.
+static void ApplyTouchSettings() {
+  PSSettings* st = PSSettings.shared;
+  rt::SetLaunchControl(st.dragLaunchControl);
+  g_phoneRumble = st.phoneVibration && CHHapticEngine.capabilitiesForHardware.supportsHaptics;
+  if (!g_phoneRumble) {
+    [g_phoneMotor stop];
+    g_phoneMotor = nil;
+  }
+}
+
 static void ApplyRumble() {
   uint32_t want[4];
   {
@@ -780,6 +841,16 @@ static void ApplyRumble() {
   }
   if (!g_rumbleMotors) g_rumbleMotors = [NSMapTable weakToStrongObjectsMapTable];
   if (!g_rumbleRetry) g_rumbleRetry = [NSMapTable weakToStrongObjectsMapTable];
+  if (g_phoneRumble) {  // player 1 by touch: the phone, with the stronger of the two motors
+    const float speed = float(std::max(want[0] >> 16, want[0] & 0xFFFF)) / 65535.f;
+    const float level = !rt::PlayedByTouch() ? 0.f : std::sqrt(std::min(1.f, speed));
+    if (level > 0 && !g_phoneMotor && g_phoneTries < 5) {
+      g_phoneTries++;
+      g_phoneMotor = [[PSRumbleMotor alloc] initForPhone];
+      PS_INFO("input", "rumble: the phone's haptics %s", g_phoneMotor ? "in use" : "failed to start");
+    }
+    [g_phoneMotor setLevel:level];
+  }
   for (uint32_t u = 0; u < 4; u++) {
     GCController* c = PadController(u);
     if (!c || !c.haptics) continue;
@@ -846,6 +917,9 @@ static void StopRumble() {  // main queue
   for (GCController* c in g_rumbleMotors.keyEnumerator)
     for (PSRumbleMotor* m in [g_rumbleMotors objectForKey:c]) [m stop];
   [g_rumbleMotors removeAllObjects];
+  [g_phoneMotor stop];
+  g_phoneMotor = nil;
+  g_phoneTries = 0;
   [g_rumbleRetry removeAllObjects];
 }
 
@@ -957,7 +1031,10 @@ static UIView* PSMessageBox(UIView* content, UIEdgeInsets m, CGFloat opacity) {
 - (instancetype)initInView:(UIView*)host apply:(void (^)(NSString* what))apply;
 - (void)refreshIfOpen;
 @property(nonatomic) BOOL available;  // the game runs: the gear shows
-@property(nonatomic, readonly) UIView* gear;  // (the messages sit under it)
+@property(nonatomic, readonly) UIView* gear;
+// The gear's place and size, at the screen's left edge: the top of the touch driving controls' column, whether or not
+// those show.
+- (void)placeGear:(CGPoint)center size:(CGFloat)size;
 @property(nonatomic) BOOL dimmed;  // the gear at kGearDimmed while the menu is closed (after the quit hint)
 @end
 
@@ -973,6 +1050,46 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
   return i != NSNotFound ? i + 2 : s.showFpsCounter ? 1 : 0;
 }
 
+// A slider in the in-game menu: "<title> <value>" over it. `set` while it moves; saved when let go.
+static UIStackView* MenuSlider(NSString* name, NSString* format, double min, double max, double step, double value,
+                               void (^set)(double)) {
+  NSString* (^title)(double) = ^(double v) {
+    return [NSString stringWithFormat:@"%@ %@", name, [NSString stringWithFormat:format, v]];
+  };
+  UILabel* label = PSBody(title(value));
+  [label setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
+  UISlider* slider = [UISlider new];
+  [slider.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+  __weak UISlider* weakSlider = slider;
+  slider.accessibilityLabel = name;
+  slider.minimumValue = float(min);
+  slider.maximumValue = float(max);
+  slider.value = float(value);
+  slider.minimumTrackTintColor = PS_PRIMARY;
+  slider.thumbTintColor = UIColor.whiteColor;
+  __block double now = value;
+  [slider addAction:[UIAction actionWithHandler:^(UIAction*) {
+    UISlider* sender = weakSlider;
+    const double v = std::clamp(std::round(double(sender.value) / step) * step, min, max);
+    if (!sender.tracking) sender.value = float(v);
+    if (std::fabs(now - v) < step / 10) return;
+    now = v;
+    label.text = title(v);
+    set(v);
+    if (!sender.tracking) [PSSettings.shared save];  // (Accessibility adjustments have no touch-up)
+  }] forControlEvents:UIControlEventValueChanged];
+  [slider addAction:[UIAction actionWithHandler:^(UIAction*) {
+    weakSlider.value = float(now);
+    [PSSettings.shared save];
+  }] forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+  UIStackView* control = [[UIStackView alloc] initWithArrangedSubviews:@[ label, slider ]];
+  control.axis = UILayoutConstraintAxisVertical;
+  control.spacing = 10;
+  control.layoutMarginsRelativeArrangement = YES;
+  control.layoutMargins = UIEdgeInsetsMake(4, 14, 4, 14);
+  return control;
+}
+
 @implementation PSGameMenu {
   __weak UIView* _host;
   void (^_apply)(NSString*);
@@ -982,6 +1099,9 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
   UIScrollView* _scroll;         // the options (scrolls when the panel is at its height limit)
   UIStackView* _rows;
   UIColor* _titleColor;          // row: title colour (nil: white)
+  NSArray<NSLayoutConstraint*>* _gearPlace;  // centre x, centre y, width, height
+  CGPoint _gearAt;
+  CGFloat _gearAtSize;           // (0: not placed yet)
   NSString* _page;               // nil: the main list; "aa", "aniso", "fps", "buffer", "upscaling", "overlay", "cheats"
 }
 
@@ -1002,12 +1122,13 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
   _gearBox.translatesAutoresizingMaskIntoConstraints = NO;
   _gearBox.hidden = YES;
   [host addSubview:_gearBox];
-  [NSLayoutConstraint activateConstraints:@[
-    [_gearBox.centerXAnchor constraintEqualToAnchor:host.centerXAnchor],
-    [_gearBox.topAnchor constraintEqualToAnchor:host.topAnchor constant:10],
+  _gearPlace = @[
+    [_gearBox.centerXAnchor constraintEqualToAnchor:host.safeAreaLayoutGuide.leadingAnchor constant:12 + kGearSize / 2],
+    [_gearBox.centerYAnchor constraintEqualToAnchor:host.topAnchor constant:10 + kGearSize / 2],
     [_gearBox.widthAnchor constraintEqualToConstant:kGearSize],
     [_gearBox.heightAnchor constraintEqualToConstant:kGearSize],
-  ]];
+  ];
+  [NSLayoutConstraint activateConstraints:_gearPlace];
   return self;
 }
 
@@ -1019,6 +1140,23 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
   _available = available;
   _gearBox.hidden = !available;
   if (!available) [self close];
+}
+
+- (void)placeGear:(CGPoint)center size:(CGFloat)size {
+  if (size <= 0 || (size == _gearAtSize && CGPointEqualToPoint(center, _gearAt))) return;
+  UIView* host = _host;
+  if (!host) return;
+  _gearAt = center;
+  _gearAtSize = size;
+  [NSLayoutConstraint deactivateConstraints:_gearPlace];
+  _gearPlace = @[
+    [_gearBox.centerXAnchor constraintEqualToAnchor:host.leadingAnchor constant:center.x],
+    [_gearBox.centerYAnchor constraintEqualToAnchor:host.topAnchor constant:center.y],
+    [_gearBox.widthAnchor constraintEqualToConstant:size],
+    [_gearBox.heightAnchor constraintEqualToConstant:size],
+  ];
+  [NSLayoutConstraint activateConstraints:_gearPlace];
+  _gearBox.layer.cornerRadius = size / 2;
 }
 
 - (void)setDimmed:(BOOL)dimmed {
@@ -1070,11 +1208,12 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
   NSLayoutConstraint* narrow = [_panel.widthAnchor constraintEqualToConstant:0];  // (as narrow as it can be)
   narrow.priority = UILayoutPriorityDefaultLow - 50;
   [NSLayoutConstraint activateConstraints:@[
-    [_panel.centerXAnchor constraintEqualToAnchor:host.centerXAnchor],
-    [_panel.topAnchor constraintEqualToAnchor:_gearBox.bottomAnchor constant:8],
+    // Beside the gear, its top level with the gear's (so it also leaves the touch controls under the gear alone).
+    [_panel.leadingAnchor constraintEqualToAnchor:_gearBox.trailingAnchor constant:8],
+    [_panel.topAnchor constraintEqualToAnchor:_gearBox.topAnchor],
     // As wide as its rows need, within these: a long title makes it wider, up to the screen's edges.
     [_panel.widthAnchor constraintGreaterThanOrEqualToConstant:320],
-    [_panel.widthAnchor constraintLessThanOrEqualToAnchor:host.widthAnchor constant:-24],
+    [_panel.trailingAnchor constraintLessThanOrEqualToAnchor:host.safeAreaLayoutGuide.trailingAnchor constant:-12],
     narrow,
     [_panel.heightAnchor constraintEqualToAnchor:host.heightAnchor multiplier:0.5],
     [_scroll.topAnchor constraintEqualToAnchor:c.topAnchor constant:8],
@@ -1280,6 +1419,9 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
     [self row:@"Overlay" detail:PSOverlayChoices()[PSOverlayChoice(st)] checked:NO checkSlot:YES
         chevron:@"chevron.right" enabled:YES bold:NO action:^{ [weak go:@"overlay"]; }];
     [self divider];
+    [self row:@"Controls" detail:nil checked:NO checkSlot:YES chevron:@"chevron.right" enabled:YES bold:NO
+        action:^{ [weak go:@"controls"]; }];
+    [self divider];
     [self row:@"Cheats" detail:nil checked:NO checkSlot:YES chevron:@"chevron.right" enabled:YES bold:NO
         action:^{ [weak go:@"cheats"]; }];
     // -- (new sections here, each after a divider)
@@ -1358,6 +1500,80 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
             [weak build];
           }];
     }
+  } else if ([_page isEqualToString:@"controls"]) {
+    back(@"Controls", nil);
+    [self row:@"Gyro Settings" detail:st.gyroSteering && PSGyro.available ? @"On" : @"Off" checked:NO checkSlot:YES
+        chevron:@"chevron.right" enabled:YES bold:NO action:^{ [weak go:@"gyro"]; }];
+    [self row:@"Touch Controls" detail:nil checked:NO checkSlot:YES chevron:@"chevron.right" enabled:YES bold:NO
+        action:^{ [weak go:@"touch"]; }];
+  } else if ([_page isEqualToString:@"touch"]) {  // (as the launcher's Touch Controls)
+    back(@"Touch Controls", @"controls");
+    [self row:@"Steering Mode" detail:[PSSettings touchSteeringName:st.touchSteering] checked:NO checkSlot:YES
+        chevron:@"chevron.right" enabled:YES bold:NO action:^{ [weak go:@"touchSteering"]; }];
+    [_rows addArrangedSubview:MenuSlider(@"Opacity", @"%.0f%%", 10, 100, 5, st.touchOpacity, ^(double v) {
+             st.touchOpacity = lround(v);
+             apply(@"touch");
+           })];
+    const BOOL haptics = CHHapticEngine.capabilitiesForHardware.supportsHaptics;
+    [self row:@"Phone Vibration" detail:nil checked:st.phoneVibration && haptics checkSlot:YES chevron:nil enabled:haptics
+         bold:NO action:^{
+           st.phoneVibration = !st.phoneVibration;
+           [st save];
+           apply(@"touch");
+           [weak build];
+         }];
+    [self row:@"Drag Launch Control" detail:nil checked:st.dragLaunchControl checkSlot:YES chevron:nil enabled:YES bold:NO
+       action:^{
+         st.dragLaunchControl = !st.dragLaunchControl;
+         [st save];
+         apply(@"touch");
+         [weak build];
+       }];
+  } else if ([_page isEqualToString:@"touchSteering"]) {
+    back(@"Steering Mode", @"touch");
+    for (NSString* mode in PSSettings.touchSteerings)
+      [self row:[PSSettings touchSteeringName:mode] detail:nil checked:[st.touchSteering isEqualToString:mode]
+          checkSlot:YES chevron:nil enabled:YES bold:NO action:^{
+            st.touchSteering = mode;
+            [st save];
+            apply(@"touch");
+            [weak build];
+          }];
+  } else if ([_page isEqualToString:@"gyro"]) {  // (as the launcher's Gyro Settings)
+    back(@"Gyro Settings", @"controls");
+    const BOOL has = PSGyro.available, on = st.gyroSteering && has;
+    [self row:@"Enable Gyro Steering" detail:nil checked:on checkSlot:YES chevron:nil enabled:has bold:NO action:^{
+      st.gyroSteering = !st.gyroSteering;
+      [st save];
+      apply(@"gyro");
+      [weak build];
+    }];
+    if (!has) [self note:@"This device has no gyroscope"];
+    if (on) {
+      [self row:@"Max. Rotation" detail:[NSString stringWithFormat:@"%ld°", (long)st.gyroMaxRotation] checked:NO
+          checkSlot:YES chevron:@"chevron.right" enabled:YES bold:NO action:^{ [weak go:@"gyroRotation"]; }];
+      [_rows addArrangedSubview:MenuSlider(@"Deadzone", @"%.1f°", 0, 2, 0.1, st.gyroDeadzone, ^(double v) {
+               st.gyroDeadzone = v;
+               apply(@"gyroTune");
+             })];
+      [self row:@"Roll Overlay" detail:nil checked:st.gyroRollOverlay checkSlot:YES chevron:nil enabled:YES bold:NO
+         action:^{
+           st.gyroRollOverlay = !st.gyroRollOverlay;
+           [st save];
+           [weak build];
+         }];
+    }
+  } else if ([_page isEqualToString:@"gyroRotation"]) {
+    back(@"Max. Rotation", @"gyro");
+    for (NSNumber* n in PSSettings.gyroRotations)
+      [self row:[n.stringValue stringByAppendingString:@"°"] detail:nil checked:st.gyroMaxRotation == n.integerValue
+          checkSlot:YES chevron:nil enabled:YES bold:NO action:^{
+            st.gyroMaxRotation = n.integerValue;
+            [st save];
+            apply(@"gyroTune");
+            [weak build];
+          }];
+    [self note:@"How far the phone turns to full steering lock"];
   } else if ([_page isEqualToString:@"cheats"]) {  // (as the launcher's Cheats tab, but for Set Cash)
     back(@"Cheats", nil);
     for (NSArray<NSString*>* c in @[
@@ -1677,6 +1893,9 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
   UIView* _loadBox;  // "Building/Loading #/# pipelines" (DESIGN.md: Load screen)
   PSKeyboardOverlay* _keyboard;  // a text field over the game's on-screen keyboard
   NSOperationQueue* _gyroQueue;   // gyro steering's readings (nil: off)
+  PSTouchDrive* _touch;           // the touch driving controls (hidden but in a race without a controller)
+  NSLayoutConstraint* _rollBottom;  // the roll bar's: above Look Back while those show
+  PSGyroRollBar* _rollBar;        // the roll over the game (nil: gyro steering off)
   UIInterfaceOrientation _gyroLandscape;
   UILabel* _loadLabel;
   UIProgressView* _loadBar;
@@ -1731,6 +1950,10 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
   // Touch on the game's own screens (a tap counts when the finger lifts; what is over the game has its own).
   [_metal addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(gameTapped:)]];
   [self.view addSubview:_metal];
+  _touch = [[PSTouchDrive alloc] initWithFrame:self.view.bounds];  // (under everything else over the game)
+  _touch.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  _touch.dimmedOpacity = kGearDimmed;
+  [self.view addSubview:_touch];
   _keyboard = [[PSKeyboardOverlay alloc] initWithHost:self.view];
   // Errors and "Quitting…" only: the load screen is the pipeline prebuild's.
   _status = PSBody(@"");
@@ -1748,6 +1971,14 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
 
 - (void)gameTapped:(UITapGestureRecognizer*)tap {
   if (!_running || _quitting) return;
+  if (rt::Driving()) {
+    rt::NoteTap();  // (with a controller connected: this shows the touch controls)
+    if (!rt::RaceGaugesUp()) {  // a race's introduction: any tap is A, which goes on
+      rt::SetTouchDrive(rt::kTouchHandbrake, 0);
+      rt::SetTouchDrive(0, 0);  // (held long enough for the game all the same)
+    }
+    return;
+  }
   const CGPoint p = [tap locationInView:_metal];
   rt::TouchTap(p.x, p.y, _metal.bounds.size.width, _metal.bounds.size.height);
 }
@@ -1794,8 +2025,8 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
   _loadBox = nil;
 }
 
-// "Quit game" hint (DESIGN.md): "Hold [View] + [Menu] to quit" under the
-// gear for 5 seconds once the game shows its first frame (after the pipeline
+// "Quit game" hint (DESIGN.md): "Hold [View] + [Menu] to quit" at the top
+// middle for 5 seconds once the game shows its first frame (after the pipeline
 // load screen). The controller icons are sized to the text.
 - (void)showQuitHint {
   if (_quitHint || _quitNotice) return;
@@ -1930,7 +2161,7 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
   UIView* box = PSMessageBox(content, UIEdgeInsetsMake(10, 16, 12, 16), 1);
   box.userInteractionEnabled = NO;
   [box.widthAnchor constraintGreaterThanOrEqualToConstant:240].active = YES;
-  [_toasts insertArrangedSubview:box atIndex:0];  // (under the gear, whether or not it shows yet)
+  [_toasts insertArrangedSubview:box atIndex:0];
   _quitNotice = box;
 }
 
@@ -2052,7 +2283,8 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
   _overlay = [[PSPerfOverlay alloc] initInView:self.view];
   __weak PSGame* weakMenuSelf = self;
   _menu = [[PSGameMenu alloc] initInView:self.view apply:^(NSString* what) { [weakMenuSelf applyLive:what]; }];
-  // The messages under the gear, stacked so they never cover each other.
+  _overlay.clearOf = _menu.gear;
+  // The messages at the top middle, stacked so they never cover each other.
   _toasts = [UIStackView new];
   _toasts.axis = UILayoutConstraintAxisVertical;
   _toasts.alignment = UIStackViewAlignmentCenter;
@@ -2060,7 +2292,7 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
   _toasts.translatesAutoresizingMaskIntoConstraints = NO;
   [self.view addSubview:_toasts];
   [NSLayoutConstraint activateConstraints:@[
-    [_toasts.topAnchor constraintEqualToAnchor:_menu.gear.bottomAnchor constant:8],
+    [_toasts.topAnchor constraintEqualToAnchor:self.view.topAnchor constant:10],
     [_toasts.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
     [_toasts.widthAnchor constraintLessThanOrEqualToAnchor:self.view.widthAnchor constant:-40],
   ]];
@@ -2072,6 +2304,7 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
   g_leftDeadzone = float([PSSettings deadzoneFraction:settings.leftStickDeadzone]);
   g_rightDeadzone = float([PSSettings deadzoneFraction:settings.rightStickDeadzone]);
   g_rumbleScale = settings.rumble ? float(settings.rumbleStrength) : 0.f;
+  ApplyTouchSettings();
   rt::InputSetProvider(PadProvider);
   for (GCController* c in GCController.controllers) WatchController(c);
   RefreshPads();
@@ -2429,6 +2662,7 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
   } else if ([what isEqualToString:@"overlay"]) {  // shown afresh, under the menu
     [_overlay stop];
     _overlay = [[PSPerfOverlay alloc] initInView:self.view below:_menu.gear];
+    _overlay.clearOf = _menu.gear;
   } else if ([what isEqualToString:@"pacing"]) {
     gpu::SetLivePacing(st.frameBuffer, st.frameBuffer && st.tripleBuffer, st.holdLateFrames);
   } else if ([what isEqualToString:@"aniso"]) {
@@ -2447,6 +2681,14 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
     rt::ChangeReflectionQuality(uint32_t(st.reflectionScale));  // (at the game's next frame)
   } else if ([what isEqualToString:@"shadows"]) {
     rt::ChangeShadowQuality(uint32_t(st.shadowQuality));
+  } else if ([what isEqualToString:@"gyro"]) {  // on or off
+    [self stopGyro];
+    [self startGyro];
+  } else if ([what isEqualToString:@"touch"]) {
+    [_touch settingsChanged];
+    ApplyTouchSettings();
+  } else if ([what isEqualToString:@"gyroTune"]) {
+    [self tuneGyro];
   } else if ([what isEqualToString:@"cheats"]) {
     rt::CheatChoice cheats;
     ReadCheatSwitches(st, cheats);
@@ -2514,6 +2756,19 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
   }
   if (_running) [self judgeMatch:st at:l.timestamp];
   if (_running && !_quitting) [_keyboard tickWithPad:PadConnected()];
+  if (_running && !_quitting) {
+    [_touch tick];
+    [_menu placeGear:_touch.gearCenter size:_touch.gearSize];
+    _touch.dimmed = _menu.dimmed;  // (Pause, Change View and Reset Car, with the gear)
+    if (_rollBar) {
+      const CGFloat over = _touch.shown ? _touch.lookBackTop - 6 - CGRectGetMaxY(self.view.safeAreaLayoutGuide.layoutFrame) : -10;
+      if (std::fabs(_rollBottom.constant - over) > 0.5) _rollBottom.constant = over;
+    }
+  }
+  if (_rollBar) {  // (only in a race, and not under the in-game menu's pages)
+    _rollBar.hidden = !(PSSettings.shared.gyroRollOverlay && rt::Driving());
+    if (!_rollBar.hidden) _rollBar.value = g_gyroShown.load();
+  }
   if (_gyroQueue) {  // (the phone turned over: level is the other way)
     const UIInterfaceOrientation o = self.view.window.windowScene.interfaceOrientation;
     if (o != _gyroLandscape) {
@@ -2533,16 +2788,18 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
 }
 
 // Gyro steering (Gyro.h): the phone's steering goes to the game 100 times a second, from a queue of
-// its own; the game adds it to the left stick in a race (src/runtime/gyro.h).
+// its own; the game adds it to the left stick in a race (src/runtime/gyro.h). Max. Rotation and
+// Deadzone are read at each reading, so the in-game menu changes them at once.
 - (void)startGyro {
   PSSettings* st = PSSettings.shared;
   rt::SetGyroSteering(false, 0);
+  g_gyroShown = 0;
+  [self tuneGyro];
   if (!st.gyroSteering) return;
   if (!PSGyro.available) {
     PS_LOG("gyro", "steering is on but this device has no gyroscope");
     return;
   }
-  const double center = st.gyroCenter, maxRotation = double(st.gyroMaxRotation), deadzone = st.gyroDeadzone;
   _gyroQueue = [NSOperationQueue new];
   _gyroQueue.name = @"ps.gyro";
   _gyroQueue.maxConcurrentOperationCount = 1;
@@ -2551,13 +2808,34 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
   [PSGyro startOn:_gyroQueue
         landscape:_gyroLandscape
           reading:^(PSGyroReading r) {
-            rt::SetGyroSteering(true, float([PSGyro steering:r.roll center:center maxRotation:maxRotation deadzone:deadzone]));
+            const float steer = float([PSGyro steering:r.roll maxRotation:g_gyroMax.load() deadzone:g_gyroDeadzone.load()]);
+            g_gyroShown = steer;
+            rt::SetGyroSteering(true, steer);
           }];
-  PS_LOG("gyro", "steering on: max rotation %ld, deadzone %g, straight %.1f degrees right of level%s",
-         (long)st.gyroMaxRotation, deadzone, center, st.gyroCalibrated ? " (calibrated)" : " (not calibrated)");
+  // The roll overlay: a line at the bottom middle, under the menu's gear; shown by tick: in a race.
+  _rollBar = [PSGyroRollBar new];
+  _rollBar.hidden = YES;
+  _rollBar.translatesAutoresizingMaskIntoConstraints = NO;
+  [self.view insertSubview:_rollBar belowSubview:_menu.gear];
+  UILayoutGuide* g = self.view.safeAreaLayoutGuide;
+  _rollBottom = [_rollBar.bottomAnchor constraintEqualToAnchor:g.bottomAnchor constant:-10];
+  [NSLayoutConstraint activateConstraints:@[
+    [_rollBar.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+    [_rollBar.widthAnchor constraintEqualToAnchor:self.view.widthAnchor multiplier:0.3],
+    _rollBottom,
+  ]];
+  PS_LOG("gyro", "steering on: max rotation %ld, deadzone %.1f, roll overlay %s", (long)st.gyroMaxRotation,
+         st.gyroDeadzone, st.gyroRollOverlay ? "on" : "off");
+}
+
+- (void)tuneGyro {  // Max. Rotation and Deadzone, from the settings
+  g_gyroMax = float(PSSettings.shared.gyroMaxRotation);
+  g_gyroDeadzone = float(PSSettings.shared.gyroDeadzone);
 }
 
 - (void)stopGyro {
+  [_rollBar removeFromSuperview];
+  _rollBar = nil;
   if (!_gyroQueue) return;
   [PSGyro stop];
   [_gyroQueue cancelAllOperations];
@@ -2571,6 +2849,7 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
 - (void)pauseGame {
   if (_paused || _quitting) return;
   _paused = YES;
+  [_touch releaseAll];
   PS_LOG("game", "app leaving the foreground: pausing the game");
   // (while still booting there may be no GPU thread to wait for yet: it holds
   // as soon as it starts)
@@ -2713,6 +2992,8 @@ static NSUInteger PSOverlayChoice(PSSettings* s) {
   [self resumeGame];  // (a paused game stops too, but audio and clocks are put back first)
   _quitting = YES;
   [_keyboard close];
+  [_touch releaseAll];
+  _touch.hidden = YES;
   [_link invalidate];
   _link = nil;
   [_overlay stop];
