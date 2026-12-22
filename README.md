@@ -55,9 +55,9 @@ Only one device has ever been tested with this project:
 | --- | --- | --- | --- |
 | iPhone 17 | A19 | 8 GB | 27.2.1 |
 
-At the game's native graphics settings it runs at a stable 50-60 FPS. Temperature is an issue:
-this iPhone has no vapor chamber, so it heats up during long sessions. The project is
-constantly looking at optimizations.
+It can hold every Frame Rate Limit, even 120 fps, but higher frame rates heat it up very quickly:
+this iPhone has no vapor chamber. For longer sessions, use a lower limit and play off the charger.
+The project is constantly looking at optimizations.
 
 ## Features
 
@@ -70,8 +70,8 @@ constantly looking at optimizations.
 - Reflection Quality
 - Shadow Quality, from off to Ultra
 - Motion Blur on or off
-- Frame Rate Limit of 30, 48, 60, 80 or 120 fps, with Match Screen Refresh Rate, Triple Buffer and
-  Hold frames when late
+- Frame Rate Limit of 30, 48, 60, 80 or 120 fps (48, 80 and 120 need a 120 Hz screen), with Match
+  Screen Refresh Rate, Triple Buffer and Hold frames when late
 - An FPS counter and a performance overlay
 - An in-game menu that changes most of these while you play
 
