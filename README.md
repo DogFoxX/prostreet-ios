@@ -61,11 +61,11 @@ constantly looking at optimizations.
 - Aspect Ratio: the game's 16:9, or your screen's shape
 - Anti-Aliasing: FXAA, SMAA, TAA, MSAA 2x (the game's) or 4x, Bilinear, or off
 - MetalFX Upscaling, with five upscaling targets
-- Anisotropic Filtering
+- Anisotropic Filtering and Extended Mipmaps
 - Reflection Quality
 - Shadow Quality, from off to Ultra
 - Motion Blur on or off
-- Frame Rate Limit of 30, 40, 60 or 120 fps, with Match Screen Refresh Rate, Triple Buffer and
+- Frame Rate Limit of 30, 48, 60 or 120 fps, with Match Screen Refresh Rate, Triple Buffer and
   Hold frames when late
 - An FPS counter and a performance overlay
 - An in-game menu that changes most of these while you play
@@ -85,14 +85,18 @@ Nitrous Instant Refill, No Damage, Never Blow Engine, Infinite Repair Markers, A
 (drag races), Unlock All Cars, Unlock Everything and Unlock Secret Code Rewards.
 
 **Controls**
-- Controllers, with rumble and stick deadzones. The launcher can be used with a controller too.
-- Gyro steering: steer by turning the phone, with its own calibration, deadzone and maximum
-  rotation.
-- Touch on the game's own menus, and an iOS keyboard for its text fields. Touch controls are
-  still being worked on.
+- Controllers, with rumble, stick deadzones and remappable driving controls. The launcher can be
+  used with a controller too, and shows Xbox or PlayStation icons to match it.
+- Touch driving controls, with their own speedometer: steering as buttons or analogue, adjustable
+  opacity, phone vibration and launch control for drag races.
+- Gyro steering: steer by turning the phone, with an adjustable maximum rotation and deadzone, and
+  an overlay that shows how far you steer.
+- Touch on the game's own menus, and an iOS keyboard for its text fields.
 
-**Also:** skip the startup and career videos, profiles with play history that can be exported
-and imported, and saves kept per profile.
+Touch driving controls and remapped controls need the game's own controls set to Configuration 1.
+
+**Also:** skip the startup videos, the Start screen and the career videos, profiles with play
+history that can be exported and imported, saves kept per profile, and a log with levels.
 
 ## Building your own IPA
 
