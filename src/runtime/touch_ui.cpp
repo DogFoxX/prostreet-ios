@@ -388,6 +388,69 @@ bool IsButton(const Target& t) {
   return false;
 }
 
+// ---- the rewards of a race day ----
+
+// The reward cards (FEMarkerSelection.fng): the screen's list, +0x20, has the ones that can still be
+// taken. List: +0x10 its items (+0 next; an item is 4 before that), +0x18 the highlighted one. Item:
+// +0x10 which card. The mouse isn't in the list's own input, so it is moved here.
+constexpr uint32_t kRewardCards = 0x82C32B74;  // the screen's object; +0x118 a card was taken: A goes on
+constexpr uint32_t kSetListItem = 0x824225A0;  // (list, place, -1): highlights it, with its texts
+
+bool RewardTaken(const Front& front) {
+  const uint32_t screen = Ld32(kRewardCards);
+  return front.pkgs.size() == 1 && PackageName(front.pkgs[0]) == "FEMarkerSelection.fng" && screen && Ld8(screen + 0x118);
+}
+
+// A tap on a reward card: the first one highlights it, the next takes it, as A does.
+bool TapReward(const Target& on) {
+  if (PackageName(on.pkg) != "FEMarkerSelection.fng") return false;
+  const uint32_t card = Numbered(Ld32(on.obj + 0x10), "MARKER_"), screen = Ld32(kRewardCards);
+  if (!card || !screen) return false;
+  const uint32_t list = screen + 0x20, items = list + 0x10;
+  uint32_t place = 0;
+  for (uint32_t n = Ld32(items); n != items && IsPointer(n) && place < 16; n = Ld32(n), place++) {
+    if (Ld32(n - 4 + 0x10) != card - 1) continue;
+    if (Ld32(list + 0x18) == n - 4) {
+      PS_LOG("touch", "reward %u: taken", card);
+      Press(kPadA, 0);
+      return true;
+    }
+    PS_LOG("touch", "reward %u: highlighted", card);
+    Guest call;
+    call(kSetListItem, {list, place, uint64_t(-1)});
+    call(kPlaySound, {Ld32(kSound), 7});
+    return true;
+  }
+  PS_LOG("touch", "reward %u: can't be taken", card);  // (it was, for winning the day)
+  return true;
+}
+
+// The two reward cars (FE_SelectRewardCar.fng), which the mouse can't be on: their boxes, and the
+// screen's object: +0x20 the highlighted one.
+constexpr uint32_t kRewardCar = 0x82C32B78;
+constexpr uint32_t kCarUp = 0x8243B500, kCarDown = 0x8243B550;  // (screen), with their sound
+constexpr Rect kCarBox[2] = {{-187, -110, 195, -6}, {-187, -1, 195, 104}};
+
+// A tap on that screen: as on a reward card. Beside the cars it does nothing (A would take one).
+bool TapRewardCar(const Front& front, Point at) {
+  if (front.pkgs.size() != 1 || PackageName(front.pkgs[0]) != "FE_SelectRewardCar.fng") return false;
+  const uint32_t screen = Ld32(kRewardCar);
+  for (uint32_t car = 0; screen && car < 2; car++) {
+    if (!kCarBox[car].Has(at)) continue;
+    const bool take = Ld32(screen + 0x20) == car;
+    PS_LOG("touch", "reward car %u: %s", car + 1, take ? "taken" : "highlighted");
+    if (take) {
+      Press(kPadA, 0);
+    } else {
+      Guest call;
+      call(car ? kCarDown : kCarUp, {screen});
+    }
+    return true;
+  }
+  PS_LOG("touch", "tap at %.0f, %.0f: beside the reward cars", at.x, at.y);
+  return true;
+}
+
 // A tap, on the game's thread before the menus' update.
 void StartTap(uint32_t engine, Point at) {
   const Front front = LookAtFront(engine);
@@ -431,11 +494,13 @@ void StartTap(uint32_t engine, Point at) {
     Press(best->button, best->trigger);
     return;
   }
-  if (OnlyGoesOn(front)) {
+  if (TapRewardCar(front, at)) return;
+  if (OnlyGoesOn(front) || RewardTaken(front)) {
     PS_LOG("touch", "tap at %.0f, %.0f: A, all there is in%s", at.x, at.y, front.names.c_str());
     Press(kPadA, 0);
     return;
   }
+  if (on && on->shown && TapReward(*on)) return;
   // A button that isn't the highlighted one: only highlighted, as the stick does. The next tap presses it.
   if (on && on->shown && Ld32(on->pkg + 0x8C) && Ld32(on->pkg + 0x8C) != on->obj && IsButton(*on)) {
     PS_LOG("touch", "tap at %.0f, %.0f: highlights %08X in%s", at.x, at.y, Ld32(on->obj + 0x10), front.names.c_str());
