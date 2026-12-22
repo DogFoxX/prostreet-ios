@@ -126,7 +126,7 @@ NSString* PSPlayTime(int64_t seconds);
 @property(nonatomic) NSInteger shadowQuality;
 // aspectRatio: "game" (16:9, bars at the sides) | "fill" (the screen's own shape).
 @property(nonatomic, copy) NSString* aspectRatio;
-// Frame Rate: 30 (the console's), 48, 60 or 120 frames a second (48 was 40 before 0.1.2).
+// Frame Rate: 30 (the console's), 48, 60, 80 or 120 frames a second (48 was 40 before 0.1.2).
 @property(nonatomic) BOOL motionBlur;
 @property(nonatomic) NSInteger frameRate;
 // The screen refreshes at 48 or 30 Hz when the game runs at 48 or 30 fps (120 Hz screens).
@@ -192,7 +192,8 @@ typedef struct {
 + (NSString*)antiAliasingName:(NSString*)v;
 + (NSString*)anisotropicFilteringName:(NSString*)v;  // "Off", "2x", ...
 + (NSString*)screenRatioName;  // the screen's shape, e.g. "19.5:9"
-+ (BOOL)screenIs120Hz;          // ProMotion: 40 and 120 fps need it (even pacing)
++ (BOOL)screenIs120Hz;          // ProMotion: 48, 80 and 120 fps need it (even pacing)
++ (BOOL)frameRateSuits60Hz:(NSInteger)fps;  // 30 and 60: shown evenly without it
 + (NSString*)deadzoneName:(NSString*)v;
 // Help text for a render scale: "Internal resolution: 960x540" ("... (Game)" at 100%);
 // "Upscaled resolution: ..." with upscaling on.

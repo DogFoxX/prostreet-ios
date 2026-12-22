@@ -25,7 +25,7 @@ std::vector<std::string> GpuWaitReport(uint64_t frames);
 void GpuSetRenderer(gpu::Renderer* renderer);
 // Minimum vblanks between swaps (2 = 30 fps, the console's rate; 0 = unpaced).
 void GpuSetSwapInterval(uint32_t vblanks);
-// The Frame Rate setting: 30 (the console's), 40, 60 or 120 frames a second;
+// The Frame Rate setting: 30 (the console's), 48, 60, 80 or 120 frames a second;
 // takes effect from the next frame.
 void GpuSetFrameRate(uint32_t fps);
 uint32_t GpuFrameRate();
@@ -33,7 +33,7 @@ uint32_t GpuFrameRate();
 // (Performance tab: 30, 48 or 60; 0 never; 60 until set). Any time, from the next batch.
 void GpuSetEfficientUpTo(uint32_t fps);
 // The screen's latest refresh (steady_clock seconds) and the time between
-// refreshes: the guest's vblanks (and 40/120 fps swaps) keep in step with it,
+// refreshes: the guest's vblanks (and 48/80/120 fps swaps) keep in step with it,
 // so a frame finished a fixed time after a vblank always makes the same refresh.
 void GpuSetDisplayVsync(double steadySeconds, double refresh);
 // The game read a controller (XamInputGetState): for "controller read to on screen".

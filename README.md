@@ -70,7 +70,7 @@ constantly looking at optimizations.
 - Reflection Quality
 - Shadow Quality, from off to Ultra
 - Motion Blur on or off
-- Frame Rate Limit of 30, 48, 60 or 120 fps, with Match Screen Refresh Rate, Triple Buffer and
+- Frame Rate Limit of 30, 48, 60, 80 or 120 fps, with Match Screen Refresh Rate, Triple Buffer and
   Hold frames when late
 - An FPS counter and a performance overlay
 - An in-game menu that changes most of these while you play

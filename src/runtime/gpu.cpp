@@ -53,7 +53,8 @@ std::atomic<uint64_t> g_swaps{0};
 std::atomic<uint32_t> g_swapInterval{2};
 // The Frame Rate setting: frames a second the swaps are paced to. 30 and 60
 // go by the guest's vblanks (2 or 1 each frame, as the console's 30 fps did),
-// 48 and 120 by the clock. The game's speed doesn't depend on it: it turns
+// 48 and 120 by the clock (and D3D's swap doesn't wait for a vblank then:
+// sub_82884A40, at the end). The game's speed doesn't depend on it: it turns
 // each frame's real duration into game time (game_speed.cpp).
 std::atomic<uint32_t> g_fps{30};
 std::atomic<uint32_t> g_efficientUpTo{60};  // GpuSetEfficientUpTo
@@ -1375,7 +1376,7 @@ double SteadySeconds(std::chrono::steady_clock::time_point t) {
 }
 
 // Nudges a tick time toward the nearest screen refresh, by at most 0.5 ms a
-// tick: the guest's 60 Hz (and the 48/120 fps slots) settle onto the screen's
+// tick: the guest's 60 Hz (and the 48/80/120 fps slots) settle onto the screen's
 // refreshes within a few frames and stay there, without a jump.
 std::chrono::steady_clock::time_point InStepWithDisplay(std::chrono::steady_clock::time_point t) {
   double vs = g_dispVsync.load(), r = g_dispRefresh.load();
@@ -1508,7 +1509,7 @@ void GpuSetFrameHook(GpuFrameHook hook) { g_frameHook = std::move(hook); }
 void GpuSetRenderer(gpu::Renderer* r) { g_renderer = r; }
 void GpuSetSwapInterval(uint32_t vblanks) { g_swapInterval = vblanks; }
 void GpuSetFrameRate(uint32_t fps) {
-  fps = fps == 48 || fps == 60 || fps == 120 ? fps : 30;
+  fps = fps == 48 || fps == 60 || fps == 80 || fps == 120 ? fps : 30;
   if (g_fps.exchange(fps) != fps) PS_LOG("gpu", "frame rate: %u fps", fps);
 }
 uint32_t GpuFrameRate() { return g_fps; }
@@ -1661,4 +1662,26 @@ GUEST_IMPORT(VdSwap) {
   for (int i = 0; i < 6; i++) St32(buf + 20 + i * 4, fetch ? Ld32(fetch + i * 4) : 0);
   for (int i = 11; i < 64; i++) St32(buf + i * 4, 0x80000000);
   if (AspectFrameDone()) St32(buf + 44, kSwapFillMagic);  // (payload word 10: the presenter stretches this frame)
+}
+
+// D3D's Swap. The game presents with interval ONE, so each swap waits for a guest
+// vblank, and those come at 60 Hz: a 120 fps limit gave 60 (to 0.1.3), and 48 fps
+// swaps came 17, 17, 17 and 33 ms apart. At those two rates and 80 PaceSwap alone sets the
+// pace: the swap is made with the immediate interval, and with its threshold (how much
+// of a refresh may have passed, %: bits 23-29) at 100, or it would still wait
+// (sub_828848A8). Both are the game's own again after it. 30 and 60 go by the vblanks.
+PPC_FUNC_IMPL(__imp__sub_82884A40);
+PPC_FUNC(sub_82884A40) {
+  const uint32_t fps = rt::GpuFrameRate();
+  if (fps == 30 || fps == 60) {
+    __imp__sub_82884A40(ctx, base);
+    return;
+  }
+  const uint32_t interval = ctx.r3.u32 + 13580, threshold = ctx.r3.u32 + 11844;
+  const uint32_t intervalWas = rt::Ld32(interval), thresholdWas = rt::Ld32(threshold);
+  rt::St32(interval, 0x80000000u);
+  rt::St32(threshold, (thresholdWas & ~(0x7Fu << 23)) | (100u << 23));
+  __imp__sub_82884A40(ctx, base);
+  rt::St32(interval, intervalWas);
+  rt::St32(threshold, thresholdWas);
 }

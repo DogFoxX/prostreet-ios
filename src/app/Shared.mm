@@ -307,7 +307,7 @@ NSString* PSPlayTime(int64_t s) {
         if (old) s.shadowQuality = old.integerValue;
       }
       if ([@[ @"game", @"fill" ] containsObject:d[@"aspectRatio"]]) s.aspectRatio = d[@"aspectRatio"];
-      if ([@[ @30, @48, @60, @120 ] containsObject:d[@"frameRate"]]) s.frameRate = [d[@"frameRate"] integerValue];
+      if ([@[ @30, @48, @60, @80, @120 ] containsObject:d[@"frameRate"]]) s.frameRate = [d[@"frameRate"] integerValue];
       else if ([d[@"frameRate"] isEqual:@40]) s.frameRate = 48;  // (the 40 fps limit before 0.1.2)
       if ([d[@"matchRefresh"] isKindOfClass:NSNumber.class]) s.matchRefresh = [d[@"matchRefresh"] boolValue];
       s.frameBuffer = [d[@"frameBuffer"] boolValue];
@@ -588,6 +588,7 @@ NSString* PSPlayTime(int64_t s) {
   return supported;
 }
 + (BOOL)screenIs120Hz { return UIScreen.mainScreen.maximumFramesPerSecond >= 120; }
++ (BOOL)frameRateSuits60Hz:(NSInteger)fps { return fps == 30 || fps == 60; }
 
 + (NSString*)screenRatioName {
   CGSize px = UIScreen.mainScreen.nativeBounds.size;

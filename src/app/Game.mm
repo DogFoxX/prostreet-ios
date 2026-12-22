@@ -1629,9 +1629,9 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   } else if ([_page isEqualToString:@"fps"]) {
     back(@"Frame Rate", @"graphics");
     BOOL hz120 = PSSettings.screenIs120Hz;
-    for (NSNumber* n in @[ @30, @48, @60, @120 ])
+    for (NSNumber* n in @[ @30, @48, @60, @80, @120 ])
       [self row:n.stringValue detail:nil checked:st.frameRate == n.integerValue checkSlot:YES chevron:nil
-          enabled:hz120 || (n.intValue != 48 && n.intValue != 120) bold:NO action:^{
+          enabled:hz120 || [PSSettings frameRateSuits60Hz:n.integerValue] bold:NO action:^{
             st.frameRate = n.integerValue;
             [st save];
             apply(@"fps");
@@ -2572,7 +2572,7 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
 }
 
 // The Frame Rate setting: the game's swaps are paced to it, and the screen
-// refreshes at a rate it divides (120 fps: 120 Hz; 48 fps: 48 Hz, with Match
+// refreshes at a rate it divides (120 fps: 120 Hz; 80 fps: 80 Hz; 48 fps: 48 Hz, with Match
 // Screen Refresh Rate). The Performance tab's caps (0.1.3) lower it: heat (Fair;
 // Serious and Critical), battery (50% and 20% or less, while not charging) and
 // menus (no race driven). Each holds from its point on: at Serious the Fair cap
@@ -2581,7 +2581,7 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   if (!_link || _quitting) return;
   PSSettings* st = PSSettings.shared;
   const PSPerformance perf = st.performance;
-  const NSInteger limit = !PSSettings.screenIs120Hz && (st.frameRate == 48 || st.frameRate == 120) ? 60 : st.frameRate;
+  const NSInteger limit = PSSettings.screenIs120Hz || [PSSettings frameRateSuits60Hz:st.frameRate] ? st.frameRate : 60;
   NSInteger fps = limit;
   NSString* why = nil;
   auto cap = [&](NSInteger to, NSString* reason) {
@@ -2620,14 +2620,16 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   else if (_matchedRefresh) _link.preferredFrameRateRange = CAFrameRateRangeMake(48, 48, 48);
   else if (fps == 48 || fps == 120) _link.preferredFrameRateRange = CAFrameRateRangeMake(80, 120, 120);
   else if (fps == 60) _link.preferredFrameRateRange = CAFrameRateRangeMake(60, 60, 60);
+  else if (fps == 80) _link.preferredFrameRateRange = CAFrameRateRangeMake(80, 80, 80);  // (no other rate shows it evenly; 0.1.1 was given it)
   else _link.preferredFrameRateRange = CAFrameRateRangeMake(30, 60, 60);
 }
 
-// Match Screen Refresh Rate at 48 fps: whether the frames come evenly, in windows
-// of 4 s, logged once (two in a row the same). No other rate shows 48 fps evenly
-// (60, 80 and 120 Hz don't divide by it), so 48 Hz stays asked for either way.
+// Match Screen Refresh Rate at 48 fps, and 80 fps: whether the frames come evenly, in
+// windows of 4 s, logged once (two in a row the same). No other rate shows them evenly
+// (60, 80 and 120 Hz don't divide by 48, nor 60 and 120 by 80), so it stays asked for.
 - (void)judgeMatch:(const gpu::MetalPresentStats&)st at:(CFTimeInterval)now {
-  if (!_matchedRefresh || _matchStep >= 1 || _paused || rt::GpuFrameRate() != 48) {
+  const uint32_t fps = rt::GpuFrameRate();
+  if (!(fps == 80 || (_matchedRefresh && fps == 48)) || _matchStep >= 1 || _paused) {
     _matchStart = 0;
     return;
   }
@@ -2644,8 +2646,8 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   const bool isEven = e >= u;
   _matchUnevenWindows = isEven ? std::max(_matchUnevenWindows, 0) + 1 : std::min(_matchUnevenWindows, 0) - 1;
   if (std::abs(_matchUnevenWindows) < 2) return;
-  PS_LOG("perf", "screen rate: asked for 48 Hz, the display link ran at %.0f Hz and %.0f%% of frames were even%s", hz,
-         100.0 * e / (e + u), isEven ? "" : ": iOS doesn't give 48 Hz here");
+  PS_LOG("perf", "screen rate: asked for %u Hz, the display link ran at %.0f Hz and %.0f%% of frames were even%s", fps, hz,
+         100.0 * e / (e + u), isEven ? "" : ": iOS doesn't give that here");
   _matchStep = 1;
 }
 
@@ -2715,7 +2717,7 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   // is that rate's own.
   double refresh = l.duration;
   const double step = l.targetTimestamp - l.timestamp;
-  if (_matchedRefresh && step > 0.0115 && step < 0.0135)
+  if ((_matchedRefresh || rt::GpuFrameRate() == 80) && step > 0.0115 && step < 0.0135)
     refresh = 1.0 / 80;
   else if (_matchedRefresh && step > 0.02)
     refresh = 1.0 / (NSProcessInfo.processInfo.lowPowerModeEnabled ? 60 : std::max<NSInteger>(60, UIScreen.mainScreen.maximumFramesPerSecond));

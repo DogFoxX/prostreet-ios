@@ -1162,9 +1162,9 @@ class MetalRenderer final : public Renderer {
           g_pace.inputUs += uint64_t((inputAge + std::max(0.0, t - now)) * 1e6);
           g_pace.inputFrames++;
         }
-        // (at most half a 120 Hz refresh either way: with the display link at 48 Hz, half of its 20.8 ms would
-        // count a 60 Hz screen's 17 and 33 ms frames as even)
-        double last = g_pace.lastShown.exchange(t), r = std::min(g_refresh.load(), 1.0 / 120);
+        // (at most 3.5 ms either way, under half a 120 Hz refresh: with the display link at 48 Hz, half of its 20.8 ms
+        // would count a 60 Hz screen's 17 and 33 ms frames as even, and at 80 fps 8 and 17 ms are 4.2 ms off)
+        double last = g_pace.lastShown.exchange(t), r = std::min(g_refresh.load(), 0.007);
         if (last <= 0 || t - last > 4 * interval) return;  // (first, or after a pause)
         double d2 = t - last;
         if (d2 > interval + r / 2) g_pace.longer++;
