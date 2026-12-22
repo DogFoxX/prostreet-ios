@@ -10,6 +10,9 @@ toolchain.yml
 # Logs from the app (log.txt and the like)
 log*.txt
 
+# A phone's record of the game's shaders (the build adds it to assets/pipelines.txt)
+/pipelines.bin
+
 # The mods' downloads (see toolchain-example.yml: they are read from the mods folder)
 assets/mods/
 

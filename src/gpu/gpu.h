@@ -222,7 +222,9 @@ MetalPresentStats GetMetalStats();
 // threads.
 using PrebuildProgress = std::function<void(uint32_t done, uint32_t total, bool loading)>;
 // (pipelines recorded with a sample count `aa` does not use are skipped)
-void PrebuildMetalPipelines(const std::string& dir, AntiAliasing aa, const PrebuildProgress& progress);
+// `shipped`: a record that comes with the app ("": none), for pipelines not met on this device yet.
+void PrebuildMetalPipelines(const std::string& dir, const std::string& shipped, AntiAliasing aa,
+                            const PrebuildProgress& progress);
 
 // Pipelines recorded in `dir`/pipelines.bin (the launcher's Cache section).
 size_t CountRecordedPipelines(const std::string& dir);

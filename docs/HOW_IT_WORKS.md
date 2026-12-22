@@ -108,8 +108,10 @@ what it asks for:
 
 - **Shaders.** The game's shaders are Xenos microcode. Each is decoded
   (`src/gpu/shader.cpp`) and translated to Metal Shading Language (`src/gpu/msl.cpp`) the
-  first time it is used, then compiled by Metal and kept. Vertex shaders read vertex data
-  straight from the game's memory, so nothing is copied.
+  first time it is used, then compiled by Metal and kept. That takes long enough to be seen, so
+  the app has a list of what the game uses (`assets/pipelines.txt`) and builds it all before the
+  game starts. Vertex shaders read vertex data straight from the game's memory, so nothing is
+  copied.
 - **Textures.** The console stores textures tiled and big-endian, in formats of its own.
   They are untiled and converted for Metal (`src/gpu/texture.cpp`) and kept. The pages
   they are in are made read-only, so the renderer only looks at a texture again once the

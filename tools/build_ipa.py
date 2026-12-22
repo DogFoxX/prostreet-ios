@@ -363,6 +363,9 @@ def main():
         shutil.copy(svg, os.path.join(app_dir, os.path.basename(svg)))
     for name in ("hdui.pak", "hdliveries.pak"):  # the HD texture mods (tools/gen_textures.py)
         shutil.copy(os.path.join(ROOT, "out", "mods", name), os.path.join(app_dir, name))
+    # the shaders and pipelines the game uses, built at its first start (tools/pipeline_list.py)
+    tool("pipeline_list.py", tc, "build")
+    shutil.copy(os.path.join(ROOT, "out", "pipelines.bin"), app_dir)
     with open(os.path.join(app_dir, "Info.plist"), "wb") as f:
         plistlib.dump(info_plist(version, icons), f, fmt=plistlib.FMT_BINARY)
     with open(os.path.join(app_dir, "PkgInfo"), "w") as f:

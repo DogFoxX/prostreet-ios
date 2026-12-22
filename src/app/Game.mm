@@ -2460,7 +2460,7 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
       });
       return;
     }
-    // Pipelines the game made in earlier sessions, before it starts.
+    // Pipelines the game made in earlier sessions, and those of the app's list, before it starts.
     // Kept in Documents/cache (pipelines.bin, .metalar, .stamp), which the
     // game also sees as its cache drive.
     NSFileManager* fm = NSFileManager.defaultManager;
@@ -2493,7 +2493,8 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
     metal.frameBuffer = settings.frameBuffer;
     metal.tripleBuffer = settings.frameBuffer && settings.tripleBuffer;
     metal.holdLate = settings.holdLateFrames;
-    gpu::PrebuildMetalPipelines(PSStd(pipeDir), metal.aa, [weakSelf](uint32_t done, uint32_t total, bool loading) {
+    NSString* shipped = [NSBundle.mainBundle pathForResource:@"pipelines" ofType:@"bin"];
+    gpu::PrebuildMetalPipelines(PSStd(pipeDir), shipped ? PSStd(shipped) : std::string(), metal.aa, [weakSelf](uint32_t done, uint32_t total, bool loading) {
       PSGame* me = weakSelf;
       if (!me) return;
       me->_loadProgress = (uint64_t(done) << 33) | (uint64_t(total) << 1) | (loading ? 1 : 0);

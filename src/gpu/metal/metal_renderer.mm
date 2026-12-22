@@ -3490,7 +3490,8 @@ size_t CountRecordedPipelines(const std::string& dir) {
   return pipes.size();
 }
 
-void PrebuildMetalPipelines(const std::string& dir, AntiAliasing aa, const PrebuildProgress& progress) {
+void PrebuildMetalPipelines(const std::string& dir, const std::string& shipped, AntiAliasing aa,
+                            const PrebuildProgress& progress) {
   @autoreleasepool {
   PipelineStore& st = Store();
   auto t0 = std::chrono::steady_clock::now();
@@ -3503,6 +3504,7 @@ void PrebuildMetalPipelines(const std::string& dir, AntiAliasing aa, const Prebu
   std::vector<PipelineDesc> all;
   bool upgrade = false;
   size_t good = ReadRecord(recPath, shaders, all, &upgrade);
+  const size_t own = all.size();
   if (!st.record) {  // record from now on, after what is there
     if (good < 8 || upgrade) {
       st.record = fopen(recPath.c_str(), "wb");
@@ -3527,6 +3529,19 @@ void PrebuildMetalPipelines(const std::string& dir, AntiAliasing aa, const Prebu
     for (auto& [h, sh] : shaders) st.recordedShaders.insert(h);
     for (auto& p : all) st.recordedPipelines.insert(p.Key());
     if (!st.record) PS_LOG("metal", "prebuild: cannot write %s", recPath.c_str());
+  }
+  // The list that comes with the app (tools/pipeline_list.py), for what this phone
+  // hasn't met yet. Its own record stays its own: the list isn't copied into it.
+  if (!shipped.empty()) {
+    std::unordered_set<uint64_t> have;
+    for (auto& p : all) have.insert(p.Key());
+    std::vector<PipelineDesc> more;
+    bool old = false;
+    ReadRecord(shipped, shaders, more, &old);
+    for (auto& p : more)
+      if (have.insert(p.Key()).second) all.push_back(p);
+    PS_LOG("metal", "prebuild: %zu pipelines met on this device, %zu more from the app's list of %zu", own, all.size() - own,
+           more.size());
   }
   std::vector<PipelineDesc> todo;
   uint32_t counts = SampleCounts(aa), otherAa = 0;

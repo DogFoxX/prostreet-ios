@@ -108,7 +108,12 @@ The steps, in order:
 5. `tools/build_guest.py`: that code compiled for arm64
 6. `tools/build_ffmpeg.py`: FFmpeg's XMA decoder
 7. `tools/gen_textures.py`: the HD UI and HD Liveries packs, to `out/mods`
-8. The app, linked and packed into the IPA
+8. The app, linked and packed into the IPA, with the shader list `tools/pipeline_list.py` makes
+
+The app builds the game's shaders before the game starts, from a list (`assets/pipelines.txt`). What
+a phone met beyond that list is in `cache/pipelines.bin`, in the app's folder in the Files app. Put that
+file at the project root and the next build adds it to the list and the IPA. The file has shaders of
+the game in it, so git ignores it. The list has none: the build reads them from your disc image.
 
 ## 7. Install
 
