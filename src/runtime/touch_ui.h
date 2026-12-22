@@ -50,6 +50,11 @@ void KeyboardCancel();
 // Skip Start Screen: its START is pressed by itself, once a session. Before boot.
 void SetSkipStartScreen(bool on);
 
+// While on, a race that is driven goes to the game's own pause screen (START is pressed for it), also
+// one that only starts then. Nothing happens in the menus, and turning it off leaves the race paused.
+// For what the app shows over the game with the controller taken from it (Remap Controls). Any thread.
+void HoldRacePaused(bool on);
+
 // The session ended.
 void TouchReset();
 

@@ -6,6 +6,7 @@
 #include "touch_ui.h"
 
 #include "gyro.h"
+#include "touch_drive.h"
 
 #include <algorithm>
 #include <chrono>
@@ -293,6 +294,19 @@ void NoteDriving(uint32_t engine) {
     hud |= PackageName(p).rfind("HUD_", 0) == 0;
   }
   g_driving = hud && !menu;
+}
+
+// HoldRacePaused: START, again each second while a race is still driven (the game takes none in some
+// moments, e.g. before the start).
+std::atomic<bool> g_holdPaused{false};
+void PauseIfHeld() {
+  static Clock::time_point pressed;
+  if (!g_holdPaused.load(std::memory_order_relaxed) || !g_driving.load(std::memory_order_relaxed)) return;
+  if (g_buttons.load() || Clock::now() - pressed < std::chrono::seconds(1)) return;
+  PS_LOG("touch", "START, to pause the race");
+  pressed = Clock::now();
+  g_ownPad = true;  // (as a tap: without a controller connected)
+  Press(kPadStart, 0);
 }
 
 // PS_TOUCH_LOG: what a tap found.
@@ -751,8 +765,10 @@ void SetSkipStartScreen(bool on) {
 
 bool Driving() { return g_driving.load(std::memory_order_relaxed); }
 
+void HoldRacePaused(bool on) { g_holdPaused = on; }
+
 void TouchReset() {
-  g_driving = false;
+  g_driving = g_holdPaused = false;
   std::lock_guard<std::mutex> l(g_mu);
   g_keyboard = {};
   g_keyboardDone = g_keyboardCancel = false;
@@ -806,6 +822,16 @@ static void ScriptedTaps() {
     else KeyboardDone(typed.front().second);
     typed.erase(typed.begin());
   }
+  // PS_HOLD_PAUSED="<from>:<to>": races are held paused between those seconds.
+  static double from = 0, to = 0;
+  static const bool holds = getenv("PS_HOLD_PAUSED") && sscanf(getenv("PS_HOLD_PAUSED"), "%lf:%lf", &from, &to) == 2;
+  if (holds) HoldRacePaused(now >= from && now < to);
+  // PS_TOUCH_LOG with PS_TOUCH_PLAY: the car's speed, every 2 s of driving.
+  static double said = 0;
+  if (const DriveGauges g = TouchGauges(); Logging() && g.controls && now - said >= 2) {
+    said = now;
+    PS_LOG("touch", "%.0f s: speed %.0f, gear %d, %.0f rpm", now, double(g.speed), g.gear, double(g.rpm));
+  }
 }
 #endif
 
@@ -833,6 +859,7 @@ PPC_FUNC(sub_824D36B8) {
   SkipStartScreen(engine);
   KeyboardFrame(engine);
   NoteDriving(engine);
+  PauseIfHeld();
   if (g_step == Step::None) {
     Point at;
     bool tap = false;

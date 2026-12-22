@@ -13,6 +13,7 @@
 #import "Audio.h"
 #import "Gyro.h"
 #import "PadNav.h"
+#import "Remap.h"
 #import "Shared.h"
 #import "TouchDrive.h"
 
@@ -47,7 +48,6 @@ extern uint8_t* g_base;  // guest address space (runtime/memory.cpp)
 #include "../runtime/pause.h"
 #include "../runtime/profile.h"
 #include "../runtime/reflections.h"
-#include "../runtime/remap.h"
 #include "../runtime/shadow.h"
 #include "../runtime/threads.h"
 #include "../runtime/title_update.h"
@@ -567,18 +567,26 @@ static NSString* GiB(double bytes) {
 static std::mutex g_padMu;
 static rt::PadState g_pads[4];
 
+// While Remap Controls is open over the game the game's controllers are there but nothing is pressed
+// on them; after it, until everything is let go (the B that closed it isn't the game's).
+enum class PadsTo { Game, App, GameOnceLetGo };
+static PadsTo g_padsTo = PadsTo::Game;  // (g_padMu)
+
 static rt::PadState PadProvider(uint32_t user) {
   std::lock_guard<std::mutex> l(g_padMu);
-  return g_pads[user & 3];
+  if (g_padsTo == PadsTo::Game) return g_pads[user & 3];
+  rt::PadState idle;
+  idle.connected = g_pads[user & 3].connected;
+  return idle;
 }
 
 static int16_t StickAxis(float v) {
   return (int16_t)std::clamp((int)lroundf(v * 32767.f), -32768, 32767);
 }
 
-// Controls settings, read when the session starts.
-static float g_leftDeadzone = 0, g_rightDeadzone = 0;  // fractions of full tilt (0: none added)
-static float g_rumbleScale = 1;                        // 0: rumble off
+// Controls settings, at the start and from the in-game menu.
+static float g_leftDeadzone = 0, g_rightDeadzone = 0;  // fractions of full tilt (0: none added); input queue
+static float g_rumbleScale = 1;                        // 0: rumble off; main queue
 
 // A radial deadzone: tilt inside it reads as centred, and the rest of the
 // range is stretched so full tilt still reads full.
@@ -636,7 +644,12 @@ static bool PollControllers(bool store = true) {
   }
   if (!store) return quitCombo;
   std::lock_guard<std::mutex> l(g_padMu);
-  for (int i = 0; i < 4; i++) g_pads[i] = next[i];
+  bool held = false;
+  for (int i = 0; i < 4; i++) {
+    g_pads[i] = next[i];
+    held |= next[i].buttons || next[i].leftTrigger > 30 || next[i].rightTrigger > 30;  // (XInput's own threshold)
+  }
+  if (g_padsTo == PadsTo::GameOnceLetGo && !held) g_padsTo = PadsTo::Game;
   return quitCombo;
 }
 
@@ -658,6 +671,23 @@ static void UnwatchController(GCController* c) {
 }
 static void RefreshPads() {  // (connected, disconnected, started)
   dispatch_async(InputQueue(), ^{ PollControllers(); });
+}
+static void GivePads(PadsTo to) {
+  {
+    std::lock_guard<std::mutex> l(g_padMu);
+    g_padsTo = to;
+  }
+  RefreshPads();
+}
+static void ApplyDeadzones() {
+  PSSettings* st = PSSettings.shared;
+  const float left = float([PSSettings deadzoneFraction:st.leftStickDeadzone]);
+  const float right = float([PSSettings deadzoneFraction:st.rightStickDeadzone]);
+  dispatch_async(InputQueue(), ^{
+    g_leftDeadzone = left;
+    g_rightDeadzone = right;
+    PollControllers();
+  });
 }
 
 #pragma mark - Game session
@@ -900,6 +930,13 @@ static void ApplyRumble() {
   }
 }
 
+// Rumble and its strength, for what the motors do now too. Main queue.
+static void ApplyRumbleSettings() {
+  PSSettings* st = PSSettings.shared;
+  g_rumbleScale = st.rumble ? float(st.rumbleStrength) : 0.f;
+  ApplyRumble();
+}
+
 // Called on the game's thread: keep the latest speeds, apply them on the main queue.
 static void RumbleSink(uint32_t user, uint16_t left, uint16_t right) {
   std::lock_guard<std::mutex> l(g_rumbleMu);
@@ -1102,7 +1139,7 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   NSArray<NSLayoutConstraint*>* _gearPlace;  // centre x, centre y, width, height
   CGPoint _gearAt;
   CGFloat _gearAtSize;           // (0: not placed yet)
-  NSString* _page;               // nil: the main list; "aa", "aniso", "fps", "buffer", "upscaling", "overlay", "cheats"
+  NSString* _page;               // nil: the main list; "aa", "aniso", "fps", "buffer", "upscaling", "overlay", "cheats", "controller" ...
 }
 
 - (instancetype)initInView:(UIView*)host apply:(void (^)(NSString*))apply {
@@ -1502,10 +1539,48 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
     }
   } else if ([_page isEqualToString:@"controls"]) {
     back(@"Controls", nil);
+    [self row:@"Controller" detail:nil checked:NO checkSlot:YES chevron:@"chevron.right" enabled:YES bold:NO
+        action:^{ [weak go:@"controller"]; }];
     [self row:@"Gyro Settings" detail:st.gyroSteering && PSGyro.available ? @"On" : @"Off" checked:NO checkSlot:YES
         chevron:@"chevron.right" enabled:YES bold:NO action:^{ [weak go:@"gyro"]; }];
     [self row:@"Touch Controls" detail:nil checked:NO checkSlot:YES chevron:@"chevron.right" enabled:YES bold:NO
         action:^{ [weak go:@"touch"]; }];
+  } else if ([_page isEqualToString:@"controller"]) {  // (as the launcher's Controller section)
+    back(@"Controller", @"controls");
+    [self row:@"Remap Controls" detail:nil checked:NO checkSlot:YES chevron:@"chevron.right" enabled:YES bold:NO
+       action:^{
+         [weak close];
+         apply(@"remap");  // (a race goes to its pause screen; the launcher's sheet opens over it)
+       }];
+    [self note:@"Set in-game controls to Configuration 1"];
+    [self row:@"Rumble" detail:nil checked:st.rumble checkSlot:YES chevron:nil enabled:YES bold:NO action:^{
+      st.rumble = !st.rumble;
+      [st save];
+      apply(@"rumble");
+      [weak build];
+    }];
+    if (st.rumble)
+      [_rows addArrangedSubview:MenuSlider(@"Rumble strength", @"%g", 0, 16, 0.5, st.rumbleStrength, ^(double v) {
+               st.rumbleStrength = v;
+               apply(@"rumble");
+             })];
+    [self row:@"Left stick deadzone" detail:[PSSettings deadzoneName:st.leftStickDeadzone] checked:NO checkSlot:YES
+        chevron:@"chevron.right" enabled:YES bold:NO action:^{ [weak go:@"leftDeadzone"]; }];
+    [self row:@"Right stick deadzone" detail:[PSSettings deadzoneName:st.rightStickDeadzone] checked:NO checkSlot:YES
+        chevron:@"chevron.right" enabled:YES bold:NO action:^{ [weak go:@"rightDeadzone"]; }];
+  } else if ([_page isEqualToString:@"leftDeadzone"] || [_page isEqualToString:@"rightDeadzone"]) {
+    const BOOL left = [_page isEqualToString:@"leftDeadzone"];
+    back(left ? @"Left stick deadzone" : @"Right stick deadzone", @"controller");
+    NSString* now = left ? st.leftStickDeadzone : st.rightStickDeadzone;
+    for (NSString* v in PSSettings.deadzones)
+      [self row:[PSSettings deadzoneName:v] detail:nil checked:[now isEqualToString:v] checkSlot:YES chevron:nil
+          enabled:YES bold:NO action:^{
+            if (left) st.leftStickDeadzone = v;
+            else st.rightStickDeadzone = v;
+            [st save];
+            apply(@"deadzone");
+            [weak build];
+          }];
   } else if ([_page isEqualToString:@"touch"]) {  // (as the launcher's Touch Controls)
     back(@"Touch Controls", @"controls");
     [self row:@"Steering Mode" detail:[PSSettings touchSteeringName:st.touchSteering] checked:NO checkSlot:YES
@@ -1892,6 +1967,7 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   BOOL _heatDismissed;       // the player closed the warning: not again until the device cools down
   UIView* _loadBox;  // "Building/Loading #/# pipelines" (DESIGN.md: Load screen)
   PSKeyboardOverlay* _keyboard;  // a text field over the game's on-screen keyboard
+  PSPadNav* _remapPad;           // the controller in Remap Controls over the game (nil: not open)
   NSOperationQueue* _gyroQueue;   // gyro steering's readings (nil: off)
   PSTouchDrive* _touch;           // the touch driving controls (hidden but in a race without a controller)
   NSLayoutConstraint* _rollBottom;  // the roll bar's: above Look Back while those show
@@ -2301,10 +2377,10 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   _queue = dispatch_queue_create("ps.game", DISPATCH_QUEUE_SERIAL);
   _observers = [NSMutableArray array];
   PSSettings* settings = PSSettings.shared;
-  g_leftDeadzone = float([PSSettings deadzoneFraction:settings.leftStickDeadzone]);
-  g_rightDeadzone = float([PSSettings deadzoneFraction:settings.rightStickDeadzone]);
+  ApplyDeadzones();
   g_rumbleScale = settings.rumble ? float(settings.rumbleStrength) : 0.f;
   ApplyTouchSettings();
+  GivePads(PadsTo::Game);
   rt::InputSetProvider(PadProvider);
   for (GCController* c in GCController.controllers) WatchController(c);
   RefreshPads();
@@ -2482,16 +2558,7 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
       };
       rt::SetHdTextures(pack(st.hdUi, @"hdui"), pack(st.hdLiveries, @"hdliveries"));
     }
-    {  // Remapped driving controls (Controls tab, "Remap Controls")
-      rt::DriveControl binds[rt::kDriveActionCount];
-      for (int i = 0; i < rt::kDriveActionCount; i++) {
-        NSString* bind = st.driveBinds[@(rt::kDriveActions[i].id)];
-        binds[i] = rt::DriveControl::kNone;
-        for (size_t c = 1; c < size_t(rt::DriveControl::kCount); c++)
-          if ([bind isEqualToString:@(rt::kDriveControls[c].id)]) binds[i] = rt::DriveControl(c);
-      }
-      rt::SetDriveBinds(binds);
-    }
+    PSApplyDriveBinds();  // Remapped driving controls (Controls tab, "Remap Controls")
     {  // Cheats
       rt::CheatChoice cheats;
       ReadCheatSwitches(st, cheats);
@@ -2687,6 +2754,12 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   } else if ([what isEqualToString:@"gyro"]) {  // on or off
     [self stopGyro];
     [self startGyro];
+  } else if ([what isEqualToString:@"remap"]) {
+    [self showRemap];
+  } else if ([what isEqualToString:@"rumble"]) {
+    ApplyRumbleSettings();
+  } else if ([what isEqualToString:@"deadzone"]) {
+    ApplyDeadzones();
   } else if ([what isEqualToString:@"touch"]) {
     [_touch settingsChanged];
     ApplyTouchSettings();
@@ -2697,6 +2770,29 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
     ReadCheatSwitches(st, cheats);
     rt::ChangeCheats(cheats);
   }
+}
+
+// Remap Controls from the in-game menu: the launcher's own sheet. A race goes to the game's pause
+// screen and is still there after it. The controller is the sheet's meanwhile (PSPadNav, as in the
+// launcher), not the game's.
+- (void)showRemap {
+  if (!_running || _quitting || self.presentedViewController) return;
+  rt::HoldRacePaused(true);
+  [_touch releaseAll];
+  GivePads(PadsTo::App);
+  PSSheet* sheet = PSRemapSheet();
+  __weak PSGame* weakSelf = self;
+  sheet.closed = ^{ [weakSelf remapClosed]; };
+  [self presentViewController:sheet animated:YES completion:nil];
+  _remapPad = [[PSPadNav alloc] initWithRoot:self];
+  [_remapPad start];
+}
+
+- (void)remapClosed {
+  [_remapPad stop];
+  _remapPad = nil;
+  rt::HoldRacePaused(false);
+  GivePads(PadsTo::GameOnceLetGo);
 }
 
 - (void)tick:(CADisplayLink*)l {
@@ -2726,8 +2822,8 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
     double steady = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     rt::GpuSetDisplayVsync(l.timestamp + (steady - CACurrentMediaTime()), refresh);
   }
-  // Hold Select + Start for 3 seconds to quit to the launcher (no confirmation).
-  if (PollControllers(false)) {
+  // Hold Select + Start for 3 seconds to quit to the launcher (no confirmation; not under Remap Controls).
+  if (PollControllers(false) && !_remapPad) {
     CFTimeInterval now = CACurrentMediaTime();
     if (_holdStart == 0) {
       _holdStart = now;

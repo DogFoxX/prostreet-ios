@@ -31,6 +31,7 @@ UIView* PSSheetHeaderButton(UIImage* icon, NSString* title, PSPadKey key, NSStri
 @interface PSSheet : UIViewController
 - (instancetype)initWithTitle:(NSString*)title actions:(NSArray<UIView*>*)actions content:(UIView*)content;
 @property(nonatomic, copy) void (^laidOut)(void);  // after each layout (the sheet's size may have changed)
+@property(nonatomic, copy) void (^closed)(void);   // once it is gone, however it was closed
 @end
 
 // "New Profile": asks for a name. `create` makes the profile and gives what was wrong

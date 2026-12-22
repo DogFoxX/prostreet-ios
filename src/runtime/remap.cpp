@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -116,28 +117,33 @@ std::string Describe() {
 
 #ifndef __APPLE__
 // Desktop tests: PS_REMAP="<action>=<control>,..." (the settings' names, remap.h; an empty control
-// unbinds). The rest keep Configuration 1.
-bool ScriptedBinds() {
-  {
-    const char* s = getenv("PS_REMAP");
-    if (!s || !*s) return false;
-    DriveControl binds[kDriveActionCount];
-    for (int i = 0; i < kDriveActionCount; i++) binds[i] = kDriveActions[i].config1;
-    for (const char* p = s; p && *p;) {
-      const char* end = strchr(p, ',');
-      const std::string item(p, end ? end : p + strlen(p));
-      if (const size_t eq = item.find('='); eq != item.npos) {
-        const std::string action = item.substr(0, eq), control = item.substr(eq + 1);
-        for (int i = 0; i < kDriveActionCount; i++)
-          if (action == kDriveActions[i].id)
-            for (size_t c = 0; c < size_t(C::kCount); c++)
-              if (control == kDriveControls[c].id) binds[i] = C(c);
-      }
-      p = end ? end + 1 : nullptr;
+// unbinds). The rest keep Configuration 1. PS_REMAP_THEN="<seconds>:<list>" changes them that long
+// after the game's first reading, as the in-game menu does.
+void ReadBinds(const char* s) {
+  DriveControl binds[kDriveActionCount];
+  for (int i = 0; i < kDriveActionCount; i++) binds[i] = kDriveActions[i].config1;
+  for (const char* p = s; p && *p;) {
+    const char* end = strchr(p, ',');
+    const std::string item(p, end ? end : p + strlen(p));
+    if (const size_t eq = item.find('='); eq != item.npos) {
+      const std::string action = item.substr(0, eq), control = item.substr(eq + 1);
+      for (int i = 0; i < kDriveActionCount; i++)
+        if (action == kDriveActions[i].id)
+          for (size_t c = 0; c < size_t(C::kCount); c++)
+            if (control == kDriveControls[c].id) binds[i] = C(c);
     }
-    SetDriveBinds(binds);
+    p = end ? end + 1 : nullptr;
   }
-  return true;
+  SetDriveBinds(binds);
+}
+void ScriptedBinds() {
+  using Clock = std::chrono::steady_clock;
+  static const Clock::time_point t0 = Clock::now();
+  static const char* first = getenv("PS_REMAP");
+  static const char* then = getenv("PS_REMAP_THEN");
+  if (static std::atomic<bool> done{false}; first && *first && !done.exchange(true)) ReadBinds(first);
+  if (!then || !strchr(then, ':') || std::chrono::duration<double>(Clock::now() - t0).count() < atof(then)) return;
+  if (static std::atomic<bool> done{false}; !done.exchange(true)) ReadBinds(strchr(then, ':') + 1);
 }
 #endif
 
@@ -155,8 +161,7 @@ void SetDriveBinds(const DriveControl (&binds)[kDriveActionCount]) {
 
 PadState DriveRemap(uint32_t user, const PadState& pad) {
 #ifndef __APPLE__
-  static const bool scripted = ScriptedBinds();
-  (void)scripted;
+  ScriptedBinds();
 #endif
   if (user != 0 || !pad.connected || g_identity.load(std::memory_order_acquire)) return pad;
   const bool driving = Driving();

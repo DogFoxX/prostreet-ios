@@ -43,6 +43,18 @@ static NSAttributedString* WithIcon(NSString* before, NSString* control, NSStrin
   return s;
 }
 
+void PSApplyDriveBinds(void) {
+  NSDictionary<NSString*, NSString*>* saved = PSSettings.shared.driveBinds;
+  DriveControl binds[rt::kDriveActionCount];
+  for (int i = 0; i < rt::kDriveActionCount; i++) {
+    NSString* bind = saved[@(rt::kDriveActions[i].id)];
+    binds[i] = DriveControl::kNone;
+    for (size_t c = 1; c < kControls; c++)
+      if ([bind isEqualToString:@(rt::kDriveControls[c].id)]) binds[i] = DriveControl(c);
+  }
+  rt::SetDriveBinds(binds);
+}
+
 #pragma mark - The controller's controls
 
 // How far each control is pressed (0..1), the most of any controller.
@@ -202,6 +214,12 @@ static void ReadLevels(float (&lv)[kControls]) {
   if ((_down & _fresh & bBit) && now - _bAt >= 1.0) [self finish:nil];
 }
 
+// (over the game: landscape, as what it is shown over)
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+  UIViewController* under = self.presentingViewController;
+  return under ? under.supportedInterfaceOrientations : super.supportedInterfaceOrientations;
+}
+
 - (void)finish:(NSString*)control {
   if (_done) return;
   _done = YES;
@@ -244,6 +262,7 @@ static void ReadLevels(float (&lv)[kControls]) {
   binds[action] = control;
   st.driveBinds = binds;
   [st save];
+  PSApplyDriveBinds();
   PS_LOG("launcher", "remap: %s on %s", action.UTF8String, control.UTF8String);
   [self refresh];
 }
@@ -317,7 +336,7 @@ static UIView* ActionRow(PSRemapRows* rows, const rt::DriveActionInfo& a) {
   return row;
 }
 
-UIViewController* PSRemapSheet(void) {
+PSSheet* PSRemapSheet(void) {
   PSRemapRows* rows = [PSRemapRows new];
   rows.icons = [NSMutableDictionary dictionary];
   rows.binds = [NSMutableDictionary dictionary];
@@ -367,6 +386,7 @@ UIViewController* PSRemapSheet(void) {
     PSSettings* st = PSSettings.shared;
     st.driveBinds = PSSettings.defaultDriveBinds;
     [st save];
+    PSApplyDriveBinds();
     PS_LOG("launcher", "remap: back to Configuration 1");
     [rows refresh];
   });

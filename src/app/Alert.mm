@@ -42,6 +42,12 @@ struct PSAlertChoice {
   return self;
 }
 
+// (over the game: landscape, as what it is shown over)
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+  UIViewController* under = self.presentingViewController;
+  return under ? under.supportedInterfaceOrientations : super.supportedInterfaceOrientations;
+}
+
 - (UIButton*)button:(const PSAlertChoice&)choice {
   UIButton* b = [UIButton buttonWithType:UIButtonTypeCustom];
   [b setTitle:choice.title forState:UIControlStateNormal];

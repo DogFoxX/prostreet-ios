@@ -242,6 +242,17 @@ UIView* PSSheetHeaderButton(UIImage* icon, NSString* title, PSPadKey key, NSStri
   if (self.laidOut) self.laidOut();
 }
 
+- (void)viewDidDisappear:(BOOL)animated {
+  [super viewDidDisappear:animated];
+  if (self.closed && self.isBeingDismissed) self.closed();
+}
+
+// (over the game: landscape, as what it is shown over)
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+  UIViewController* under = self.presentingViewController;
+  return under ? under.supportedInterfaceOrientations : super.supportedInterfaceOrientations;
+}
+
 @end
 
 #pragma mark - New Profile
