@@ -2435,6 +2435,7 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
     rt::SetAppliedTitleUpdateDir(PSStd(PSAppliedTuDir()));
     rt::SetMotionBlur(st.motionBlur);
     rt::SetMovieSkips(st.skipStartupVideos, st.skipCareerVideos);
+    rt::SetSkipStartScreen(st.skipStartScreen);
     {  // Built-in mods
       rt::ModChoice mods;
       if ([st.handlingMod isEqualToString:@"noob"]) mods.handling = rt::Handling::NoobsOverhaul;

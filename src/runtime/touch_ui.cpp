@@ -449,6 +449,35 @@ void StartTap(uint32_t engine, Point at) {
   g_step = Step::Over;
 }
 
+// ---- Skip Start Screen ----
+
+std::atomic<bool> g_skipStart{false};
+
+// START is pressed for the player as soon as the Start screen is there, and again until it is
+// gone. Only the first time: the screen can be used after that. (The game's own wait before it
+// takes START: sub_827B28C8 below.)
+void SkipStartScreen(uint32_t engine) {
+  static Clock::time_point pressed;
+  static bool pressing = false;
+  if (!g_skipStart.load(std::memory_order_relaxed)) {
+    pressing = false;
+    return;
+  }
+  bool there = false, takes = false;
+  for (uint32_t p = Ld32(engine + 0xE0); p; p = Ld32(p + 4))
+    if (PackageName(p) == "Splash.fng") there = true, takes = TakesInput(p);
+  if (!there) {
+    if (pressing) g_skipStart = pressing = false;
+    return;
+  }
+  if (!takes || g_buttons.load() || (pressing && Clock::now() - pressed < std::chrono::milliseconds(300))) return;
+  if (!pressing) PS_LOG("touch", "Start screen skipped");
+  pressing = true;
+  pressed = Clock::now();
+  g_ownPad = true;  // (as a tap: without a controller connected the game has none to start with)
+  Press(kPadStart, 0);
+}
+
 // ---- the game's keyboard ----
 
 // Object 82B587B4: the text being typed; +0x27C its box: +4 what kind of text, +8 the
@@ -650,6 +679,11 @@ void NoteController(uint32_t user, const PadState& pad) {
   if (connects || held & ~was) g_tapped = false;
 }
 
+void SetSkipStartScreen(bool on) {
+  g_skipStart = on;
+  if (on) PS_LOG("touch", "skip start screen: on");
+}
+
 bool Driving() { return g_driving.load(std::memory_order_relaxed); }
 
 void TouchReset() {
@@ -660,6 +694,7 @@ void TouchReset() {
   g_taps.clear();
   g_buttons = 0;
   g_ownPad = g_tapped = false;
+  g_skipStart = false;
   g_step = Step::None;
   g_inUpdate = false;
 }
@@ -715,6 +750,9 @@ PPC_FUNC(sub_824D36B8) {
   const uint32_t engine = ctx.r3.u32;
 #ifndef __APPLE__
   ScriptedTaps();
+  static const bool skip = getenv("PS_SKIP_START") != nullptr;
+  static bool set = false;
+  if (skip && !set) set = true, SetSkipStartScreen(true);
 #endif
   if (Logging()) {
     static std::string last;
@@ -727,6 +765,7 @@ PPC_FUNC(sub_824D36B8) {
     last = now;
     if (!looked && Clock::now() - changed > std::chrono::milliseconds(1500)) looked = true, LogFront(LookAtFront(engine));
   }
+  SkipStartScreen(engine);
   KeyboardFrame(engine);
   NoteDriving(engine);
   if (g_step == Step::None) {
@@ -748,6 +787,19 @@ PPC_FUNC(sub_824D36B8) {
   if (!click) return;
   g_step = g_step == Step::Away ? Step::None : Step(int(g_step) + 1);
   if (g_step == Step::None) St8(engine + 1, 0);
+}
+
+// The game's start, each frame: (this); +4 what it is at (0x11 the Start screen), +0xC8 when that
+// came up, in 1/4000 s. START is only taken 4 s later: to skip the screen, they are over at once.
+constexpr uint32_t kGameTime = 0x83092270;
+PPC_FUNC_IMPL(__imp__sub_827B28C8);
+PPC_FUNC(sub_827B28C8) {
+  const uint32_t self = ctx.r3.u32;
+  if (g_skipStart.load(std::memory_order_relaxed) && Ld32(self + 4) == 0x11) {
+    const uint32_t over = Ld32(kGameTime) - 4 * 4000 - 40;
+    if (int32_t(Ld32(self + 0xC8) - over) > 0) St32(self + 0xC8, over);
+  }
+  __imp__sub_827B28C8(ctx, base);
 }
 
 // Where the mouse is (empty on the console): (this, { s16 x, y, wheel; u16 buttons }).

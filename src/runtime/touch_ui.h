@@ -47,6 +47,9 @@ void KeyboardDone(const std::string& text);
 // Presses Back (B).
 void KeyboardCancel();
 
+// Skip Start Screen: its START is pressed by itself, once a session. Before boot.
+void SetSkipStartScreen(bool on);
+
 // The session ended.
 void TouchReset();
 

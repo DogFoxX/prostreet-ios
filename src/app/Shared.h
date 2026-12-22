@@ -72,6 +72,7 @@ NSString* PSPlayTime(int64_t seconds);
 + (NSArray<NSString*>*)overlayMetrics;
 - (BOOL)showsOverlayMetric:(NSString*)metric;
 @property(nonatomic) BOOL skipStartupVideos;
+@property(nonatomic) BOOL skipStartScreen;
 @property(nonatomic) BOOL skipCareerVideos;
 // Built-in mods (src/runtime/mods.h); they take effect at the next Play.
 @property(nonatomic, copy) NSString* handlingMod;    // "off" | "noob" | "sharp"

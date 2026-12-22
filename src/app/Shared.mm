@@ -245,6 +245,7 @@ NSString* PSPlayTime(int64_t s) {
       if ([d[@"overlayOpacity"] isKindOfClass:NSNumber.class])
         s.overlayOpacity = std::clamp<NSInteger>(lround([d[@"overlayOpacity"] doubleValue] / 5) * 5, 5, 100);
       s.skipStartupVideos = [d[@"skipStartupVideos"] boolValue];
+      s.skipStartScreen = [d[@"skipStartScreen"] boolValue];
       s.skipCareerVideos = [d[@"skipCareerVideos"] boolValue];
       if ([@[ @"off", @"noob", @"sharp" ] containsObject:d[@"handlingMod"]]) s.handlingMod = d[@"handlingMod"];
       s.multiUnlocker = [d[@"multiUnlocker"] boolValue];
@@ -368,6 +369,7 @@ NSString* PSPlayTime(int64_t s) {
   self.overlayOpacity = 75;
   self.hiddenOverlayMetrics = [NSSet set];
   self.skipStartupVideos = NO;
+  self.skipStartScreen = NO;
   self.skipCareerVideos = NO;
   self.handlingMod = @"off";
   self.multiUnlocker = NO;
@@ -432,6 +434,7 @@ NSString* PSPlayTime(int64_t s) {
     @"hiddenOverlayMetrics" : self.hiddenOverlayMetrics.allObjects,
     @"overlayOpacity" : @(self.overlayOpacity),
     @"skipStartupVideos" : @(self.skipStartupVideos),
+    @"skipStartScreen" : @(self.skipStartScreen),
     @"skipCareerVideos" : @(self.skipCareerVideos),
     @"handlingMod" : self.handlingMod,
     @"multiUnlocker" : @(self.multiUnlocker),

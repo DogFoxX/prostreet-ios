@@ -1482,12 +1482,17 @@ static NSString* PSCash(int64_t cash) {
 }
 
 - (void)buildGame:(UIStackView*)page {
-  UIStackView* s = [self card:@"Videos and Cutscenes" in:page];
+  UIStackView* s = [self card:@"Skip Startup and Cutscenes" in:page];
   PSSettings* st = PSSettings.shared;
   [s addArrangedSubview:[self toggle:@"Skip Startup Videos"
                                 help:@"Load straight to the START screen"
                                   on:st.skipStartupVideos
                               action:@selector(skipStartup:)]];
+  [s addArrangedSubview:[self divider]];
+  [s addArrangedSubview:[self toggle:@"Skip Start Screen"
+                                help:@"Goes past the START screen by itself"
+                                  on:st.skipStartScreen
+                              action:@selector(skipStartScreen:)]];
   [s addArrangedSubview:[self divider]];
   [s addArrangedSubview:[self toggle:@"Skip Career Videos"
                                 help:@"Skips cutscene and tutorial videos"
@@ -2115,6 +2120,10 @@ static UIImage* PSChevron(BOOL open) {
 }
 - (void)skipStartup:(UISwitch*)sw {
   PSSettings.shared.skipStartupVideos = sw.on;
+  [PSSettings.shared save];
+}
+- (void)skipStartScreen:(UISwitch*)sw {
+  PSSettings.shared.skipStartScreen = sw.on;
   [PSSettings.shared save];
 }
 - (void)skipCareer:(UISwitch*)sw {
