@@ -4,6 +4,13 @@
 
 <h3 align="center">NFS ProStreet Xbox 360 recompiled to run natively on iOS</h3>
 
+<div align="center">
+
+[![Static Badge](https://img.shields.io/badge/Listed_on-PortLibrary-black?labelColor=%23c8f76a)](https://portlibrary.com/port/nfs-prostreet-ios/)
+[![Static Badge](https://img.shields.io/badge/Listed_on-PlayPorted-black?labelColor=%23d0275a)](https://playported.com/ports/4279-need-for-speed-prostreet/)
+
+</div>
+
 > [!NOTE]
 > This project was built with the help of [Claude Code](https://claude.com/claude-code).
 
