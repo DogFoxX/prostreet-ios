@@ -178,6 +178,11 @@ typedef struct {
 @property(nonatomic) BOOL phoneVibration;
 @property(nonatomic) BOOL dragLaunchControl;
 @property(nonatomic) NSInteger touchOpacity;  // 10..100 in steps of 5: the controls (the speedometer: its background)
+// "Edit Positions" (src/app/TouchEdit.h): where the controls were moved to, "normal" and "drag" races apart, each
+// a control's id (touch_layout.h) to its middle, x from the middle of the screen and y from its top, in design
+// pixels. What isn't in it is where it is by default. touchScale: the size of them all, 10..200%.
+@property(nonatomic, copy) NSDictionary<NSString*, NSDictionary<NSString*, NSArray<NSNumber*>*>*>* touchLayouts;
+@property(nonatomic) NSInteger touchScale;
 + (NSArray<NSString*>*)touchSteerings;
 + (NSString*)touchSteeringName:(NSString*)mode;
 // Remapped driving controls (Controls tab, "Remap Controls"; src/runtime/remap.h): each driving

@@ -9,11 +9,13 @@
 #include <cmath>
 
 #include "../runtime/touch_drive.h"
+#include "touch_layout.h"
 
-// Sizes and places are those of the design (docs/TOUCH_CONTROLS_DESIGN.md): pixels of a screen
-// 1311 x 603, scaled by the height. What is on the left keeps its distance to the left edge, what
-// is on the right to the right one.
-static const CGFloat kDesignW = 1311, kDesignH = 603;
+using touch::Item;
+
+// Sizes are those of the design (docs/TOUCH_CONTROLS_DESIGN.md): pixels of a screen 603 high, scaled by the height
+// and by the Scale of "Edit Positions". Where each control is: touch_layout.h.
+static const CGFloat kPlateW = 134, kPlateGap = 28;  // the steering buttons
 static const CGFloat kPadTravel = 64;  // how far the analogue pad goes each way: its edge is at the arrow then
 #define TD_BACK PS_RGB(0x1E1E1E)
 #define TD_BORDER PS_RGB(0xB6B9B8)
@@ -223,20 +225,28 @@ constexpr CFTimeInterval kNitrousPress = 0.15;
   NSMapTable<UITouch*, NSNumber*>* _touches;  // which of _fingers each is
   std::array<Finger, 10> _fingers;
   CAShapeLayer *_pause, *_view, *_reset, *_lookBack, *_handbrake, *_brake, *_gas, *_shift;
-  CAShapeLayer *_pad, *_knob, *_left, *_right;  // steering: the round pad (Analogue), the two plates (Buttons)
+  CAShapeLayer *_pad, *_knob, *_left, *_right;  // steering: the round pad and its knob (Analogue), the two plates (Buttons)
   CAShapeLayer *_padMarks, *_plateMarks;        // their "<" and ">"
   CAShapeLayer* _gasTop;                        // two more lines where the nitrous icon would be
   CALayer* _nitrousIcon;
   CALayer* _steering;  // all of the steering: faded as one
-  CGFloat _k, _w;
-  CGFloat _column;      // the middle of the left edge's buttons
-  CGFloat _shiftRight;  // the camera at the right: the speedometer moves in
+  CAShapeLayer* _gear;                          // only in "Edit Positions": over the game it is the in-game menu's own
+  CGFloat _k;       // points to a design pixel
+  double _scale;    // 1: the design's sizes
+  touch::Screen _screen;
+  touch::Point _saved[2][touch::kItems];  // as moved in "Edit Positions": in a race, in a drag race
+  bool _moved[2][touch::kItems];
+  touch::Point _centers[touch::kItems];   // where they are now
+  BOOL _dragRace;   // the drag race's positions (its burnout too)
   UIInterfaceOrientation _laidOut;
   BOOL _analogue, _drag, _nitrous, _burnout, _noShot;
   float _steer, _target;  // now, and where the fingers want it
   CFTimeInterval _last, _nitrousUntil;
   uint32_t _held;
   BOOL _wasShown;
+  BOOL _editing;  // in "Edit Positions", shrunk: how large the screen itself is, and its safe area
+  CGSize _editScreen;
+  UIEdgeInsets _editSafe;
 }
 
 static CAShapeLayer* Plate(CALayer* in, bool border) {
@@ -281,15 +291,30 @@ static CAShapeLayer* Lines(CALayer* in, UIColor* color) {
     _speedo = [PSSpeedo new];
     [self addSubview:_speedo];
     _dimmedOpacity = 1;
+    [self readLayout];
     [self fade];
   }
   return self;
 }
 
+- (void)readLayout {
+  PSSettings* st = PSSettings.shared;
+  _scale = double(st.touchScale) / 100;
+  for (int drag = 0; drag < 2; drag++) {
+    NSDictionary<NSString*, NSArray<NSNumber*>*>* saved = st.touchLayouts[drag ? @"drag" : @"normal"];
+    for (int i = 0; i < touch::kItems; i++) {
+      NSArray<NSNumber*>* at = saved[@(touch::kItemIds[i])];
+      _moved[drag][i] = at != nil;
+      if (at) _saved[drag][i] = {at[0].doubleValue, at[1].doubleValue};
+    }
+  }
+}
+
 // The Opacity setting: each control as a whole, but the speedometer's background only. Each has its own, so what is
 // blended is no larger than they are.
 - (void)fade {
-  const float opacity = float(PSSettings.shared.touchOpacity) / 100;
+  float opacity = float(PSSettings.shared.touchOpacity) / 100;
+  if (_editing) opacity = std::max(opacity, 0.6f);  // (what can't be seen can't be moved)
   [CATransaction begin];
   [CATransaction setDisableActions:YES];
   for (CALayer* l in @[ _steering, _shift, _lookBack, _handbrake, _brake, _gas ]) l.opacity = opacity;
@@ -311,7 +336,7 @@ static CAShapeLayer* Lines(CALayer* in, UIColor* color) {
     _analogue = analogue;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    [self placePad];
+    [self place];
     [self arrange];
     [CATransaction commit];
   }
@@ -321,20 +346,29 @@ static CAShapeLayer* Lines(CALayer* in, UIColor* color) {
 - (BOOL)shown {
   return !self.hidden;
 }
-- (CGFloat)left:(CGFloat)x {
-  return x * _k;
+- (CGPoint)middle:(Item)i {
+  return CGPointMake(_centers[i].x * _k, _centers[i].y * _k);
 }
-- (CGFloat)right:(CGFloat)x {
-  return _w - (kDesignW - x) * _k;
+// What an item covers, in design pixels.
+- (touch::Box)box:(Item)i {
+  const touch::Point half = touch::Half(i, _analogue);
+  return touch::Around(_centers[i], {half.x * _scale, half.y * _scale});
 }
 - (CGPoint)gearCenter {
-  return CGPointMake(_column, 44 * _k);
+  return [self middle:touch::kMenu];
 }
 - (CGFloat)gearSize {
-  return 60 * _k;
+  return 60 * _k * _scale;
 }
+// The top of what is in the lower middle of the screen, where the gyro's roll line goes: its bottom if nothing is.
 - (CGFloat)lookBackTop {
-  return 508 * _k;
+  double top = touch::kDesignH;
+  for (int i = 0; i < touch::kItems; i++) {
+    if (i == touch::kShift && !_drag) continue;
+    const touch::Box b = [self box:Item(i)];
+    if (b.right > _screen.w * 0.35 && b.left < _screen.w * 0.65 && b.bottom > touch::kDesignH * 0.75) top = std::min(top, b.top);
+  }
+  return std::max(top, touch::kDesignH / 2) * _k;
 }
 
 - (void)icon:(UIImage*)image in:(CALayer*)parent at:(CGPoint)center color:(UIColor*)color {
@@ -359,38 +393,37 @@ static CAShapeLayer* Lines(CALayer* in, UIColor* color) {
   if (size.width <= size.height) return;  // (only in landscape, as the game)
   [CATransaction begin];
   [CATransaction setDisableActions:YES];
-  _w = size.width;
-  _k = size.height / kDesignH;
-  const CGFloat k = _k;
-  // The camera cut-out is in the middle of one of the short sides. The left edge's buttons are clear of it either
-  // way round: just inside the 16:9 picture, and never in the unsafe area. The speedometer makes room for it.
-  _shiftRight = 0;
+  _k = size.height / touch::kDesignH;
+  // Shrunk in "Edit Positions": the room at its edges is that of the whole screen, shrunk as well.
+  const CGFloat shrunk = _editing ? size.height / std::max<CGFloat>(1, _editScreen.height) : 1;
+  const UIEdgeInsets safe = _editing ? _editSafe : self.safeAreaInsets;
   const UIInterfaceOrientation o = self.window.windowScene.interfaceOrientation;
-  const UIEdgeInsets safe = self.safeAreaInsets;
   _laidOut = o;
-  _column = std::max({44 * k, (_w - size.height * 16 / 9) / 2 + 30 * k, safe.left + 4 + 30 * k});
-  if (o == UIInterfaceOrientationLandscapeLeft && safe.right > 30)
-    _shiftRight = std::max<CGFloat>(0, safe.right - (kDesignW - 1274) * k);
+  _screen.w = size.width / _k;
+  _screen.px = shrunk / _k;
+  _screen.safeLeft = safe.left * _screen.px;
+  _screen.safeRight = safe.right * _screen.px;
+  // The camera cut-out is in the middle of one of the short sides.
+  _screen.camera = o == UIInterfaceOrientationLandscapeLeft ? 1 : o == UIInterfaceOrientationLandscapeRight ? -1 : 0;
+  const CGFloat k = _k * _scale;
 
-  auto round = [&](CAShapeLayer* l, CGPoint at, CGFloat r, UIImage* icon, UIColor* color) {
+  auto round = [&](CAShapeLayer* l, CGFloat r, UIImage* icon, UIColor* color) {
     l.sublayers = nil;
     l.lineWidth = 3 * k;
-    l.position = at;
     l.path = [UIBezierPath bezierPathWithArcCenter:CGPointZero radius:r * k startAngle:0 endAngle:2 * M_PI clockwise:YES].CGPath;
     [self icon:icon in:l at:CGPointZero color:color];
   };
-  const CGFloat column = _column;
-  round(_pause, {column, 118 * k}, 30, PSSymbol(@"pause.fill", 24 * k, UIImageSymbolWeightBold), UIColor.whiteColor);
-  round(_view, {column, 192 * k}, 30, PSSymbol(@"camera.fill", 21 * k, UIImageSymbolWeightRegular), UIColor.whiteColor);
-  round(_reset, {column, 266 * k}, 30, PSSymbol(@"arrow.clockwise", 25 * k, UIImageSymbolWeightSemibold), UIColor.whiteColor);
-  round(_lookBack, {_w / 2, 543 * k}, 34, PSSvgImage(@"rear-view", 48 * k), PS_ACCENT);
-  round(_handbrake, {[self right:1033], 352 * k}, 34, PSSvgImage(@"handbrake", 48 * k), PS_ACCENT);
+  if (_gear) round(_gear, 30, PSSymbol(@"gearshape.fill", 27 * k, UIImageSymbolWeightRegular), UIColor.whiteColor);
+  round(_pause, 30, PSSymbol(@"pause.fill", 24 * k, UIImageSymbolWeightBold), UIColor.whiteColor);
+  round(_view, 30, PSSymbol(@"camera.fill", 21 * k, UIImageSymbolWeightRegular), UIColor.whiteColor);
+  round(_reset, 30, PSSymbol(@"arrow.clockwise", 25 * k, UIImageSymbolWeightSemibold), UIColor.whiteColor);
+  round(_lookBack, 34, PSSvgImage(@"rear-view", 48 * k), PS_ACCENT);
+  round(_handbrake, 34, PSSvgImage(@"handbrake", 48 * k), PS_ACCENT);
 
-  auto plate = [&](CAShapeLayer* l, CGRect r, CGFloat radius) {
+  auto plate = [&](CAShapeLayer* l, CGFloat width, CGFloat height, CGFloat radius) {
     l.sublayers = nil;
     l.lineWidth = 5 * k;
-    l.position = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
-    const CGRect about = CGRectMake(-r.size.width / 2, -r.size.height / 2, r.size.width, r.size.height);
+    const CGRect about = CGRectMake(-width / 2 * k, -height / 2 * k, width * k, height * k);
     l.path = [UIBezierPath bezierPathWithRoundedRect:about cornerRadius:radius * k].CGPath;
   };
   auto rows = [&](CAShapeLayer* l, CGFloat halfWidth, CGFloat first, int n) {  // (accent lines, 18 apart)
@@ -402,16 +435,16 @@ static CAShapeLayer* Lines(CALayer* in, UIColor* color) {
     l.lineWidth = 3 * k;
     l.path = p.CGPath;
   };
-  plate(_brake, CGRectMake([self right:959], 443 * k, 147 * k, 123 * k), 30);
+  plate(_brake, 147, 123, 30);
   rows(Lines(_brake, PS_ACCENT), 58, -36, 5);
-  plate(_gas, CGRectMake([self right:1137], 391 * k, 89 * k, 175 * k), 30);
+  plate(_gas, 89, 175, 30);
   rows(Lines(_gas, PS_ACCENT), 29, -8.5, 5);
   rows(_gasTop, 29, -44.5, 2);
   [_gas addSublayer:_gasTop];
   [self drawNitrous];
   [_gas addSublayer:_nitrousIcon];
 
-  plate(_shift, CGRectMake([self left:197], 174 * k, 91 * k, 176 * k), 26);
+  plate(_shift, 91, 176, 26);
   {
     CAShapeLayer* marks = Lines(_shift, PS_ACCENT);
     marks.lineWidth = 3 * k;
@@ -435,65 +468,63 @@ static CAShapeLayer* Lines(CALayer* in, UIColor* color) {
     gate.path = p.CGPath;
   }
 
-  const CGPoint middle = [self steering];
-  round(_pad, middle, 62, nil, nil);
+  round(_pad, 62, nil, nil);
   _pad.lineWidth = 5 * k;
-  [self placePad];
   _knob.path = [UIBezierPath bezierPathWithArcCenter:CGPointZero radius:26 * k startAngle:0 endAngle:2 * M_PI clockwise:YES].CGPath;
-  for (int side = -1; side <= 1; side += 2) {
-    CAShapeLayer* l = side < 0 ? _left : _right;
-    l.lineWidth = 4 * k;
-    l.position = middle;
-    // From the arrow's point around to the knob, which it leaves room for.
-    const CGFloat r = 47, half = 32, in = std::sqrt(r * r - half * half), a = std::asin(half / r);
-    UIBezierPath* p = [UIBezierPath bezierPath];
-    [p moveToPoint:CGPointMake(side * 139 * k, 0)];
-    [p addLineToPoint:CGPointMake(side * 106 * k, -half * k)];
-    [p addLineToPoint:CGPointMake(side * in * k, -half * k)];
-    if (side > 0)
-      [p addArcWithCenter:CGPointZero radius:r * k startAngle:-a endAngle:a clockwise:YES];
-    else
-      [p addArcWithCenter:CGPointZero radius:r * k startAngle:M_PI + a endAngle:M_PI - a clockwise:NO];
-    [p addLineToPoint:CGPointMake(side * 106 * k, half * k)];
-    [p closePath];
-    l.path = p.CGPath;
-  }
-  auto marks = [&](CAShapeLayer* l, CGFloat x) {
+  for (CAShapeLayer* l in @[ _left, _right ]) plate(l, kPlateW, 108, 30);
+  auto marks = [&](CAShapeLayer* l, CGFloat x, CGFloat halfWidth, CGFloat halfHeight) {  // "<" and ">", x from the middle
     UIBezierPath* p = [UIBezierPath bezierPath];
     for (int side = -1; side <= 1; side += 2) {
-      [p moveToPoint:CGPointMake(side * (x - 6) * k, -14 * k)];
-      [p addLineToPoint:CGPointMake(side * (x + 6) * k, 0)];
-      [p addLineToPoint:CGPointMake(side * (x - 6) * k, 14 * k)];
+      [p moveToPoint:CGPointMake(side * (x - halfWidth) * k, -halfHeight * k)];
+      [p addLineToPoint:CGPointMake(side * (x + halfWidth) * k, 0)];
+      [p addLineToPoint:CGPointMake(side * (x - halfWidth) * k, halfHeight * k)];
     }
     l.lineWidth = 3 * k;
-    l.position = middle;
     l.path = p.CGPath;
   };
-  marks(_plateMarks, 84);
-  marks(_padMarks, 135);
-  _speedo.frame = CGRectMake([self right:957] - _shiftRight, 208 * k, 317 * k, 87 * k);
+  marks(_plateMarks, (kPlateW + kPlateGap) / 2, 8, 18);
+  marks(_padMarks, 135, 6, 14);
+  [self place];
   [self arrange];
   [CATransaction commit];
-  // The minimap, at its own size: straight above the steering. Its top runs over the drivers' list in the races that
-  // show one (the user's choice).
-  rt::SetTouchMinimap(middle.x, 405 * k, 1, _w, size.height);
+  // The minimap, at its own size: straight above where the steering is until it is moved. Its top runs over the
+  // drivers' list in the races that show one (the user's choice).
+  if (!_editing) rt::SetTouchMinimap(242 * _k, 405 * _k, 1, size.width, size.height);
+}
+
+// Everything to its place, for the race it is and the steering in use.
+- (void)place {
+  for (int i = 0; i < touch::kItems; i++)
+    _centers[i] = touch::Place(Item(i), _moved[_dragRace][i] ? &_saved[_dragRace][i] : nullptr, _scale, _analogue, _screen, !_editing);
+  const struct {
+    Item item;
+    CALayer* layer;
+  } all[] = {{touch::kMenu, _gear},           {touch::kPause, _pause}, {touch::kView, _view}, {touch::kReset, _reset}, {touch::kLookBack, _lookBack},
+             {touch::kHandbrake, _handbrake}, {touch::kBrake, _brake}, {touch::kGas, _gas},   {touch::kShift, _shift}};
+  for (const auto& a : all) a.layer.position = [self middle:a.item];
+  const CGPoint m = [self middle:touch::kSteering];
+  const CGFloat out = (kPlateW + kPlateGap) / 2 * _k * _scale;
+  _left.position = CGPointMake(m.x - out, m.y);
+  _right.position = CGPointMake(m.x + out, m.y);
+  _plateMarks.position = _padMarks.position = m;
+  [self placePad];
+  const CGFloat k = _k * _scale;
+  const CGRect speedo = CGRectMake(0, 0, 317 * k, 87 * k);
+  if (!CGSizeEqualToSize(_speedo.bounds.size, speedo.size)) _speedo.bounds = speedo;
+  _speedo.center = [self middle:touch::kSpeedo];
 }
 
 - (void)placePad {  // the analogue pad, where it is steered to: sideways only
-  const CGPoint m = [self steering];
-  _pad.position = _knob.position = CGPointMake(m.x + (_analogue ? _steer : 0) * kPadTravel * _k, m.y);
+  const CGPoint m = [self middle:touch::kSteering];
+  _pad.position = _knob.position = CGPointMake(m.x + (_analogue ? _steer : 0) * kPadTravel * _k * _scale, m.y);
 }
 
 - (void)drawNitrous {  // the bottle: grey while there is no shot to use
-  [self put:PSSvgImage(@"nitrous", 54 * _k) on:_nitrousIcon at:CGPointMake(0, -47 * _k) color:_noShot ? TD_BORDER : PS_ACCENT];
-}
-
-- (CGPoint)steering {
-  return CGPointMake([self left:242], 478 * _k);
+  [self put:PSSvgImage(@"nitrous", 54 * _k * _scale) on:_nitrousIcon at:CGPointMake(0, -47 * _k * _scale) color:_noShot ? TD_BORDER : PS_ACCENT];
 }
 
 - (void)arrange {  // what depends on the race and the settings
-  _pad.hidden = _padMarks.hidden = !_analogue;
+  _pad.hidden = _knob.hidden = _padMarks.hidden = !_analogue;
   _left.hidden = _right.hidden = _plateMarks.hidden = _analogue;
   _shift.hidden = !_drag;
   // The burnout before a drag race only needs the accelerator.
@@ -509,42 +540,42 @@ static CAShapeLayer* Lines(CALayer* in, UIColor* color) {
 
 #pragma mark Fingers
 
-static bool In(CGPoint p, CGFloat x0, CGFloat y0, CGFloat x1, CGFloat y1) { return p.x >= x0 && p.x < x1 && p.y >= y0 && p.y < y1; }
-
-// Which control is at a point: larger than what is drawn, as thumbs aren't looked at.
+// Which control is at a point: more than what is drawn (touch::Margin), as thumbs aren't looked at. Where two could
+// be, the closest one, or the one on top.
 - (Finger)at:(CGPoint)p {
-  const CGFloat k = _k;
   Finger f;
   f.at = p;
+  const touch::Point at = {p.x / _k, p.y / _k};
+  int best = -1;
+  double least = 0;
+  for (int i = touch::kPause; i <= touch::kSteering; i++) {  // (the gear is the in-game menu's; the speedometer takes none)
+    if (_burnout ? i != touch::kGas : i == touch::kShift && !_drag) continue;  // (not shown)
+    const touch::Box b = [self box:Item(i)];
+    if (!touch::Takes(Item(i), at, b, _analogue)) continue;
+    const double d = touch::Outside(at, b);
+    if (best < 0 || d <= least) best = i, least = d;
+  }
   auto button = [&](uint32_t c) {
     f.hold = Hold::Button;
     f.control = c;
-    return f;
   };
-  if (_burnout) {  // (the only one shown)
-    if (In(p, [self right:1121], 370 * k, _w, kDesignH * k)) f.hold = Hold::Gas;
-    return f;
+  switch (best) {
+    case touch::kPause: button(rt::kTouchPause); break;
+    case touch::kView: button(rt::kTouchView); break;
+    case touch::kReset: button(rt::kTouchReset); break;
+    case touch::kLookBack: button(rt::kTouchLookBack); break;
+    case touch::kHandbrake: button(rt::kTouchHandbrake); break;
+    case touch::kShift: button(at.y < _centers[touch::kShift].y ? rt::kTouchShiftUp : rt::kTouchShiftDown); break;
+    case touch::kBrake: f.hold = Hold::Brake; break;
+    case touch::kGas: f.hold = Hold::Gas; break;
+    case touch::kSteering: f.hold = Hold::Steer; break;
+    default: break;
   }
-  const CGFloat column = _column;
-  if (std::fabs(p.x - column) < 40 * k) {
-    if (p.y >= 81 * k && p.y < 155 * k) return button(rt::kTouchPause);
-    if (p.y >= 155 * k && p.y < 229 * k) return button(rt::kTouchView);
-    if (p.y >= 229 * k && p.y < 306 * k) return button(rt::kTouchReset);
-  }
-  if (_drag && In(p, [self left:190], 160 * k, [self left:305], 366 * k))
-    return button(p.y < 262 * k ? rt::kTouchShiftUp : rt::kTouchShiftDown);
-  if (std::hypot(p.x - _w / 2, p.y - 543 * k) < 52 * k) return button(rt::kTouchLookBack);
-  if (std::hypot(p.x - [self right:1033], p.y - 352 * k) < 54 * k) return button(rt::kTouchHandbrake);
-  if (In(p, [self left:50], 385 * k, [self left:434], kDesignH * k)) {
-    f.hold = Hold::Steer;
-    return f;
-  }
-  if (In(p, [self right:930], 425 * k, _w, kDesignH * k) || In(p, [self right:1112], 370 * k, _w, kDesignH * k)) f.hold = p.x < [self right:1121] ? Hold::Brake : Hold::Gas;
   return f;
 }
 
 - (UIView*)hitTest:(CGPoint)point withEvent:(UIEvent*)event {
-  if (self.hidden || !self.userInteractionEnabled) return nil;
+  if (self.hidden || !self.userInteractionEnabled || _editing) return nil;
   return [self at:point].hold != Hold::None ? self : nil;  // (the rest of the screen is the game's)
 }
 
@@ -590,23 +621,27 @@ static bool In(CGPoint p, CGFloat x0, CGFloat y0, CGFloat x1, CGFloat y1) { retu
   const CFTimeInterval now = CACurrentMediaTime();
   uint32_t held = 0;
   float want = 0;  // steering
+  const touch::Box gas = [self box:touch::kGas], brake = [self box:touch::kBrake];
   for (Finger& f : _fingers) {
     if (f.hold == Hold::Button) held |= f.control;
-    if (f.hold == Hold::Brake && f.at.x >= [self right:1121]) f.hold = Hold::Gas;
+    const touch::Point at = {f.at.x / _k, f.at.y / _k};
+    if (f.hold == Hold::Brake && touch::Takes(touch::kGas, at, gas, _analogue) && touch::Outside(at, gas) < touch::Outside(at, brake))
+      f.hold = Hold::Gas;
     if (f.hold == Hold::Brake) held |= rt::kTouchBrake;
     if (f.hold == Hold::Gas) {  // (until the finger is lifted, wherever it goes)
       held |= rt::kTouchGas;
       // Coming onto the icon is one press of nitrous, so staying there uses no more shots. Leaving it takes a bit more
       // than coming onto it, so a thumb at its edge doesn't press twice.
-      const bool on = _nitrous && (f.onNitrous ? f.at.y < 467 * _k && f.at.x > [self right:1105]
-                                               : f.at.y < 450 * _k && f.at.x > [self right:1121]);
+      const double middle = _centers[touch::kGas].y;
+      const bool on = _nitrous && (f.onNitrous ? at.y < middle - 11.5 * _scale && at.x > gas.left - 30
+                                               : at.y < middle - 28.5 * _scale && at.x > gas.left - 14);
       if (on && !f.onNitrous) _nitrousUntil = now + kNitrousPress;
       f.onNitrous = on;
     }
     if (f.hold == Hold::Steer) {
-      const CGFloat x = f.at.x - [self steering].x;
+      const double x = at.x - _centers[touch::kSteering].x;
       if (_analogue)
-        want = float(std::clamp<CGFloat>(x / (kPadTravel * _k), -1, 1));  // (the pad stays under the finger)
+        want = float(std::clamp(x / (kPadTravel * _scale), -1.0, 1.0));  // (the pad stays under the finger)
       else
         want = x < 0 ? -1 : 1;
     }
@@ -651,6 +686,14 @@ static bool In(CGPoint p, CGFloat x0, CGFloat y0, CGFloat x1, CGFloat y1) { retu
   // Turned from one landscape to the other, nothing else asks for a new layout: size and safe area stay the same.
   if (self.window.windowScene.interfaceOrientation != _laidOut) [self setNeedsLayout];
   const rt::DriveGauges g = rt::TouchGauges();
+  const BOOL dragRace = g.controls && g.drag;  // (in the menus the gear is where it is in a race)
+  if (dragRace != _dragRace) {
+    _dragRace = dragRace;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [self place];
+    [CATransaction commit];
+  }
   if (g.controls != _wasShown) {
     _wasShown = g.controls;
     if (!g.controls) [self releaseAll];
@@ -684,6 +727,97 @@ static bool In(CGPoint p, CGFloat x0, CGFloat y0, CGFloat x1, CGFloat y1) { retu
     [self apply];  // (the wheel is still turning, or nitrous is pressed for a moment)
   else
     _last = CACurrentMediaTime();
+}
+
+#pragma mark Edit Positions
+
+- (instancetype)initForScreen:(CGSize)screen safeArea:(UIEdgeInsets)safe {
+  if ((self = [self initWithFrame:CGRectZero])) {
+    _editing = YES;
+    _editScreen = screen;
+    _editSafe = safe;
+    _gear = Plate(self.layer, false);
+    _nitrous = YES;
+    self.hidden = NO;
+    [self fade];
+    rt::DriveGauges g;  // (what a race's look like)
+    g.speed = 128, g.gear = 4, g.rpm = 5200;
+    g.nitrous = g.turbo = true;
+    g.shots = 2, g.nitrousLeft = 1, g.boost = 0.6f;
+    [_speedo show:g];
+  }
+  return self;
+}
+
+- (void)setDragRace:(BOOL)dragRace {
+  _dragRace = _drag = dragRace;
+  [self setNeedsLayout];
+}
+
+- (void)edited {
+  [self readLayout];
+  [self setNeedsLayout];
+  [self layoutIfNeeded];
+}
+
+- (CGRect)safeArea {
+  const touch::Box b = touch::SafeArea(_screen);
+  return CGRectMake(b.left * _k, b.top * _k, (b.right - b.left) * _k, (b.bottom - b.top) * _k);
+}
+
+- (CGRect)frameOf:(NSInteger)item {
+  const touch::Box b = [self box:Item(item)];
+  return CGRectMake(b.left * _k, b.top * _k, (b.right - b.left) * _k, (b.bottom - b.top) * _k);
+}
+
+- (CGFloat)cornerOf:(NSInteger)item {
+  const CGFloat k = _k * _scale;
+  switch (item) {
+    case touch::kBrake:
+    case touch::kGas:
+    case touch::kSteering: return 32.5 * k;
+    case touch::kShift: return 28.5 * k;
+    case touch::kSpeedo: return 22 * k;
+    default: return [self frameOf:item].size.height / 2;
+  }
+}
+
+- (NSInteger)itemAt:(CGPoint)p {
+  const touch::Point at = {p.x / _k, p.y / _k};
+  NSInteger best = NSNotFound;
+  double least = 24;  // (as small as they may be: this much around them counts too)
+  for (int i = 0; i < touch::kItems; i++) {
+    if (i == touch::kShift && !_dragRace) continue;
+    const double d = touch::Outside(at, [self box:Item(i)]);
+    if (d <= least) best = i, least = d;
+  }
+  return best;
+}
+
+- (void)move:(NSInteger)item to:(CGPoint)p {
+  touch::Point half = touch::Half(Item(item), _analogue);
+  half.x *= _scale, half.y *= _scale;
+  touch::Point c = touch::Inside({p.x / _k, p.y / _k}, half, touch::SafeArea(_screen));
+  if (item == touch::kSteering && _analogue) c.x -= touch::kPadFromPlates.x, c.y -= touch::kPadFromPlates.y;
+  c.x -= _screen.w / 2;
+  _saved[_dragRace][item] = c;
+  _moved[_dragRace][item] = true;
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  [self place];
+  [CATransaction commit];
+}
+
+- (void)keepMoves {
+  PSSettings* st = PSSettings.shared;
+  NSMutableDictionary* at = [NSMutableDictionary dictionary];
+  for (int i = 0; i < touch::kItems; i++)
+    if (_moved[_dragRace][i])
+      at[@(touch::kItemIds[i])] = @[ @(std::round(_saved[_dragRace][i].x * 10) / 10), @(std::round(_saved[_dragRace][i].y * 10) / 10) ];
+  NSMutableDictionary* all = [st.touchLayouts mutableCopy];
+  all[_dragRace ? @"drag" : @"normal"] = at;
+  st.touchLayouts = all;
+  [st save];
 }
 
 @end

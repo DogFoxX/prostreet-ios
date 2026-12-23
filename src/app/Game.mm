@@ -253,6 +253,8 @@ static NSString* GiB(double bytes) {
   NSString* _upscaled;  // nil: upscaling is off
   NSTimer* _timer;
   NSArray<NSLayoutConstraint*>* _counterPlace;
+  NSArray<NSLayoutConstraint*>* _cornerPlace;  // the counter's place without the gear in that corner
+  BOOL _besideGear;
   BOOL _anchorRight, _dragged;
   CGPoint _want;  // dragged (or saved) origin; the shown frame is clamped on screen
   CGPoint _grab;  // while dragging: the finger's place in the panel
@@ -379,8 +381,26 @@ static NSString* GiB(double bytes) {
 // (the overlay's panel: update).
 - (void)setClearOf:(UIView*)gear {
   _clearOf = gear;
+  [self placeCounter];
+}
+// The gear is in the corner the overlay starts in: "Edit Positions" can put it anywhere.
+- (BOOL)gearInCorner {
+  const CGRect g = self.clearOf.frame;
+  return !CGRectIsEmpty(g) && CGRectGetMaxX(g) < _host.bounds.size.width * 0.4 && CGRectGetMinY(g) < 50;
+}
+- (void)placeCounter {
+  UIView* gear = _clearOf;
   if (!_counter || _anchorRight || !gear || gear.superview != _counter.superview) return;
+  const BOOL beside = [self gearInCorner];
+  if (beside == _besideGear) return;
+  _besideGear = beside;
+  if (!_cornerPlace) _cornerPlace = _counterPlace;
   [NSLayoutConstraint deactivateConstraints:_counterPlace];
+  if (!beside) {
+    _counterPlace = _cornerPlace;
+    [NSLayoutConstraint activateConstraints:_counterPlace];
+    return;
+  }
   _counterPlace = @[
     [_counter.leadingAnchor constraintEqualToAnchor:gear.trailingAnchor constant:8],
     [_counter.centerYAnchor constraintEqualToAnchor:gear.centerYAnchor],
@@ -437,6 +457,7 @@ static NSString* GiB(double bytes) {
   double fps = (double)_stamps.size();
   double frameMs = _stamps.size() > 1 ? (_stamps.back() - _stamps.front()) * 1000.0 / (double)(_stamps.size() - 1) : 0;
   if (_counter) _counter.text = [NSString stringWithFormat:@"%.0f FPS", fps];
+  [self placeCounter];
   if (!_panel) return;
 
   if (_fps && fps > 0 && _stamps.size() > 1) {  // only while the game presents frames
@@ -543,7 +564,7 @@ static NSString* GiB(double bytes) {
     f.origin.y = safe.top + 8;
     f.origin.x = _anchorRight ? host.bounds.size.width - safe.right - 8 - f.size.width : safe.left + 8;
     UIView* gear = self.clearOf;
-    if (!_anchorRight && gear) f.origin.x = std::max(f.origin.x, CGRectGetMaxX(gear.frame) + 8);
+    if (!_anchorRight && [self gearInCorner]) f.origin.x = std::max(f.origin.x, CGRectGetMaxX(gear.frame) + 8);
   } else {
     f.origin = _want;
     f.origin.x = std::clamp(f.origin.x, 0.0, std::max(0.0, host.bounds.size.width - f.size.width));
@@ -1077,6 +1098,16 @@ static UIView* PSMessageBox(UIView* content, UIEdgeInsets m, CGFloat opacity) {
 
 static const CGFloat kGearSize = 40;  // (44, the usual touch target, less 10%)
 
+// The gear takes touches around it too once it is made small ("Edit Positions"): at least as large as it is at 100%.
+@interface PSGearButton : UIButton
+@end
+@implementation PSGearButton
+- (BOOL)pointInside:(CGPoint)p withEvent:(UIEvent*)event {
+  const CGFloat more = std::max<CGFloat>(0, (kGearSize - self.bounds.size.width) / 2);
+  return CGRectContainsPoint(CGRectInset(self.bounds, -more, -more), p);
+}
+@end
+
 // The Performance Overlay page's choices. The FPS counter is the Display
 // tab's setting, which shows only while the overlay itself is off.
 static NSArray<NSString*>* PSOverlayChoices(void) {
@@ -1130,7 +1161,7 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
 @implementation PSGameMenu {
   __weak UIView* _host;
   void (^_apply)(NSString*);
-  UIView* _gearBox;
+  UIButton* _gearBox;
   UIView* _dismiss;              // catches taps outside the panel while it is open
   UIView* _panel;
   UIScrollView* _scroll;         // the options (scrolls when the panel is at its height limit)
@@ -1147,7 +1178,7 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   _host = host;
   _apply = apply;
   UIImage* gear = PSSymbol(@"gearshape.fill", 18, UIImageSymbolWeightRegular);
-  UIButton* b = [UIButton buttonWithType:UIButtonTypeSystem];
+  UIButton* b = [PSGearButton buttonWithType:UIButtonTypeSystem];
   [b setImage:gear forState:UIControlStateNormal];
   b.tintColor = UIColor.whiteColor;
   b.backgroundColor = PSOverlayBackground(1);
@@ -1181,6 +1212,7 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
 
 - (void)placeGear:(CGPoint)center size:(CGFloat)size {
   if (size <= 0 || (size == _gearAtSize && CGPointEqualToPoint(center, _gearAt))) return;
+  if (_panel) return;  // (once the menu is closed: it is placed beside the gear)
   UIView* host = _host;
   if (!host) return;
   _gearAt = center;
@@ -1194,6 +1226,7 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   ];
   [NSLayoutConstraint activateConstraints:_gearPlace];
   _gearBox.layer.cornerRadius = size / 2;
+  [_gearBox setImage:PSSymbol(@"gearshape.fill", 18 * size / kGearSize, UIImageSymbolWeightRegular) forState:UIControlStateNormal];
 }
 
 - (void)setDimmed:(BOOL)dimmed {
@@ -1244,13 +1277,22 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   UIView* c = _panel;
   NSLayoutConstraint* narrow = [_panel.widthAnchor constraintEqualToConstant:0];  // (as narrow as it can be)
   narrow.priority = UILayoutPriorityDefaultLow - 50;
+  NSLayoutConstraint* wide = [_panel.widthAnchor constraintGreaterThanOrEqualToConstant:320];
+  wide.priority = UILayoutPriorityRequired - 1;  // (a large gear in the middle leaves a little less)
+  // Beside the gear, on the side with more room, its top level with the gear's (so it also leaves the touch controls
+  // under the gear alone). With the gear lower down, its bottom is.
+  UILayoutGuide* safe = host.safeAreaLayoutGuide;
+  const BOOL right = _gearBox.center.x < host.bounds.size.width / 2;
+  const BOOL down = CGRectGetMinY(_gearBox.frame) < host.bounds.size.height * 0.45;
   [NSLayoutConstraint activateConstraints:@[
-    // Beside the gear, its top level with the gear's (so it also leaves the touch controls under the gear alone).
-    [_panel.leadingAnchor constraintEqualToAnchor:_gearBox.trailingAnchor constant:8],
-    [_panel.topAnchor constraintEqualToAnchor:_gearBox.topAnchor],
+    right ? [_panel.leadingAnchor constraintEqualToAnchor:_gearBox.trailingAnchor constant:8]
+          : [_panel.trailingAnchor constraintEqualToAnchor:_gearBox.leadingAnchor constant:-8],
+    down ? [_panel.topAnchor constraintEqualToAnchor:_gearBox.topAnchor]
+         : [_panel.bottomAnchor constraintEqualToAnchor:_gearBox.bottomAnchor],
     // As wide as its rows need, within these: a long title makes it wider, up to the screen's edges.
-    [_panel.widthAnchor constraintGreaterThanOrEqualToConstant:320],
-    [_panel.trailingAnchor constraintLessThanOrEqualToAnchor:host.safeAreaLayoutGuide.trailingAnchor constant:-12],
+    wide,
+    right ? [_panel.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-12]
+          : [_panel.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:12],
     narrow,
     [_panel.heightAnchor constraintEqualToAnchor:host.heightAnchor multiplier:0.5],
     [_scroll.topAnchor constraintEqualToAnchor:c.topAnchor constant:8],
@@ -2865,7 +2907,7 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
     [_menu placeGear:_touch.gearCenter size:_touch.gearSize];
     _touch.dimmed = _menu.dimmed;  // (Pause, Change View and Reset Car, with the gear)
     if (_rollBar) {
-      const CGFloat over = _touch.shown ? _touch.lookBackTop - 6 - CGRectGetMaxY(self.view.safeAreaLayoutGuide.layoutFrame) : -10;
+      const CGFloat over = _touch.shown ? std::min<CGFloat>(-10, _touch.lookBackTop - 6 - CGRectGetMaxY(self.view.safeAreaLayoutGuide.layoutFrame)) : -10;
       if (std::fabs(_rollBottom.constant - over) > 0.5) _rollBottom.constant = over;
     }
   }

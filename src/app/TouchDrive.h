@@ -15,4 +15,16 @@
 @property(nonatomic, readonly) CGPoint gearCenter;
 @property(nonatomic, readonly) CGFloat gearSize;
 @property(nonatomic, readonly) CGFloat lookBackTop;  // the top of what is at the bottom middle
+
+// For "Edit Positions" (TouchEdit.h): the same controls on a smaller picture of the screen. They take no touches and
+// tell the game nothing. `screen` and `safe` are the whole screen's; an item is a touch::Item (touch_layout.h).
+- (instancetype)initForScreen:(CGSize)screen safeArea:(UIEdgeInsets)safe;
+- (void)setDragRace:(BOOL)dragRace;  // the drag race's layout, else the other races'
+- (void)edited;                      // the settings' layout or scale changed
+@property(nonatomic, readonly) CGRect safeArea;  // where the controls can be
+- (NSInteger)itemAt:(CGPoint)p;      // NSNotFound: none
+- (CGRect)frameOf:(NSInteger)item;
+- (CGFloat)cornerOf:(NSInteger)item;
+- (void)move:(NSInteger)item to:(CGPoint)center;  // as far as the safe area lets it
+- (void)keepMoves;                   // to the settings
 @end

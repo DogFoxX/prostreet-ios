@@ -361,6 +361,11 @@ def main():
     icons = make_icons(app_dir)
     assets = os.path.join(ROOT, "assets")
     shutil.copy(os.path.join(assets, "hero.png"), os.path.join(app_dir, "hero.png"))  # the launcher's hero image
+    for name in ("touch-normal.jpg", "touch-drag.jpg"):  # behind the touch controls in "Edit Positions"
+        if os.path.exists(os.path.join(assets, name)):
+            shutil.copy(os.path.join(assets, name), app_dir)
+        else:
+            print(f"assets/{name} isn't there: \"Edit Positions\" has no picture of a race")
     for svg in glob.glob(os.path.join(assets, "icons", "*.svg")):  # the touch controls' icons
         shutil.copy(svg, os.path.join(app_dir, os.path.basename(svg)))
     for name in ("hdui.pak", "hdliveries.pak", "psbuttons.pak"):  # tools/gen_textures.py, gen_buttons.py

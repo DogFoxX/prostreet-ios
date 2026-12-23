@@ -8,6 +8,7 @@
 
 #include <algorithm>
 
+#include "touch_layout.h"
 #include "../core/log.h"
 #include "../runtime/remap.h"
 
@@ -216,6 +217,22 @@ NSString* PSPlayTime(int64_t s) {
   return [self.performanceOverlay isEqualToString:@"detailed"];
 }
 
+// The saved positions, without anything that isn't one.
+static NSDictionary* TouchLayouts(NSDictionary* saved) {
+  NSMutableDictionary* all = [NSMutableDictionary dictionary];
+  for (NSString* layout in @[ @"normal", @"drag" ]) {
+    if (![saved[layout] isKindOfClass:NSDictionary.class]) continue;
+    NSMutableDictionary* kept = [NSMutableDictionary dictionary];
+    for (const char* id : touch::kItemIds) {
+      NSArray* at = saved[layout][@(id)];
+      if (![at isKindOfClass:NSArray.class] || at.count != 2) continue;
+      if ([at[0] isKindOfClass:NSNumber.class] && [at[1] isKindOfClass:NSNumber.class]) kept[@(id)] = at;
+    }
+    all[layout] = kept;
+  }
+  return all;
+}
+
 + (instancetype)shared {
   static PSSettings* s;
   static dispatch_once_t once;
@@ -343,6 +360,9 @@ NSString* PSPlayTime(int64_t s) {
       if ([d[@"dragLaunchControl"] isKindOfClass:NSNumber.class]) s.dragLaunchControl = [d[@"dragLaunchControl"] boolValue];
       if ([d[@"touchOpacity"] isKindOfClass:NSNumber.class])
         s.touchOpacity = std::clamp<NSInteger>(lround([d[@"touchOpacity"] doubleValue] / 5) * 5, 10, 100);
+      if ([d[@"touchScale"] isKindOfClass:NSNumber.class])
+        s.touchScale = std::clamp<NSInteger>([d[@"touchScale"] integerValue], 10, 200);
+      if ([d[@"touchLayouts"] isKindOfClass:NSDictionary.class]) s.touchLayouts = TouchLayouts(d[@"touchLayouts"]);
       if ([d[@"driveBinds"] isKindOfClass:NSDictionary.class]) {
         NSMutableDictionary* binds = [PSSettings.defaultDriveBinds mutableCopy];
         NSMutableSet* known = [NSMutableSet set];
@@ -418,6 +438,8 @@ NSString* PSPlayTime(int64_t s) {
   self.phoneVibration = YES;
   self.dragLaunchControl = YES;
   self.touchOpacity = 75;
+  self.touchLayouts = @{};
+  self.touchScale = 100;
   self.driveBinds = PSSettings.defaultDriveBinds;
 }
 
@@ -483,6 +505,8 @@ NSString* PSPlayTime(int64_t s) {
     @"phoneVibration" : @(self.phoneVibration),
     @"dragLaunchControl" : @(self.dragLaunchControl),
     @"touchOpacity" : @(self.touchOpacity),
+    @"touchLayouts" : self.touchLayouts,
+    @"touchScale" : @(self.touchScale),
     @"driveBinds" : self.driveBinds,
   } mutableCopy];
   if (self.overlayMoved)
