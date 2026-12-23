@@ -136,6 +136,11 @@ The built-in mods are the work of their authors, from [nfsmods.xyz](https://nfsm
 | [HD UI](https://nfsmods.xyz/mod/3651) | Madevi |
 | [HD Liveries](https://nfsmods.xyz/mod/4498) | ProgAbaddon |
 
+The PlayStation button prompts, shown while a PlayStation controller is in use, are from
+[PlayStation 3 Buttons](https://nfsmods.xyz/mod/2445) by Aero_, based on EA Black Box's original
+design and art. A few that it doesn't have (d-pad directions, right stick up and down) are made
+from its own.
+
 None of the mods' files are in this repository, and their files were not changed. The changes
 the mods make to the game are applied by the app's own code. The HD UI and HD Liveries
 textures are packed at build time from your own downloads of those mods, used as they are.

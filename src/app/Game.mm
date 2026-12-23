@@ -2444,6 +2444,7 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
                                                                        usingBlock:^(NSNotification* n) {
       [weakSelf resumeGame];
     }]];
+  PSPadKeepIcon(self, ^{ rt::ShowPlayStationPrompts(PSPadIsPlayStation()); });  // (the game's button prompts)
   _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
   [self applyFrameRate];
   [self checkHeat];
@@ -2558,6 +2559,9 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
         return path ? path.fileSystemRepresentation : "";
       };
       rt::SetHdTextures(pack(st.hdUi, @"hdui"), pack(st.hdLiveries, @"hdliveries"));
+      // The game's button prompts are the controller's in use, and change with it.
+      NSString* buttons = [NSBundle.mainBundle pathForResource:@"psbuttons" ofType:@"pak"];
+      rt::SetButtonPrompts(buttons ? PSStd(buttons) : std::string());
     }
     PSApplyDriveBinds();  // Remapped driving controls (Controls tab, "Remap Controls")
     {  // Cheats

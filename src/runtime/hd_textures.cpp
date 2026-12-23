@@ -9,11 +9,15 @@
 #include "hd_textures.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -266,6 +270,81 @@ bool ReadPicture(Pack& p, const Entry& e, std::vector<uint8_t>& out) {
   return std::make_unique<Inflate>(in.data(), in.size(), out.data(), out.size())->Run();
 }
 
+uint32_t BlockBytes(const Entry& e) { return e.format == kDxt5 ? 16 : 8; }
+
+uint32_t PictureBytes(const Entry& e) {
+  uint32_t bytes = LevelBytes(e.width, e.height, BlockBytes(e), true);
+  for (uint32_t i = 1; i < e.levels; i++) bytes += LevelBytes(e.width >> i, e.height >> i, BlockBytes(e), false);
+  return bytes;
+}
+
+// The picture in guest memory of its own (PictureBytes); 0 if it can't be.
+uint32_t Load(Pack& p, const Entry& e, uint32_t bytes) {
+  std::vector<uint8_t> data;
+  if (!ReadPicture(p, e, data)) {
+    PS_LOG("mods", "%s: error: picture %08X is damaged", p.title, e.name);
+    return 0;
+  }
+  const uint32_t addr = rt::AllocTop(bytes), block = BlockBytes(e);
+  if (!addr) return 0;
+  rt::WatchHostWrite(addr, bytes);
+  uint32_t at = addr;
+  const uint8_t* src = data.data();
+  for (uint32_t i = 0; i < e.levels; i++) {
+    const uint32_t w = std::max(e.width >> i, 1), h = std::max(e.height >> i, 1);
+    const uint32_t row = Blocks(w) * block, step = RowBytes(w, block, !i);
+    for (uint32_t y = 0; y < Blocks(h); y++, src += row) memcpy(rt::Host(at + y * step), src, row);
+    at += LevelBytes(w, h, block, !i);
+  }
+  return addr;
+}
+
+// A fetch constant changed to the picture's place, size, levels and format; the game's
+// filters, wrapping and channel order stay.
+void PointAt(uint32_t fetch[6], const Entry& e, uint32_t addr) {
+  const uint32_t high = fetch[1] & 0xE0000000;
+  const uint32_t mips = e.levels > 1 ? addr + LevelBytes(e.width, e.height, BlockBytes(e), true) : 0;
+  fetch[0] = (fetch[0] & 0x003FFFFF) | (AlignUp(e.width, 32) / 32) << 22;  // (the top bit: not tiled)
+  fetch[1] = high | (addr & 0x1FFFF000) | (fetch[1] & 0xF00) | e.format;   // (byte order as it is)
+  fetch[2] = (e.width - 1u) | (e.height - 1u) << 13;
+  fetch[4] = (fetch[4] & ~0x3FCu) | (e.levels - 1u) << 6;
+  fetch[5] = (fetch[5] & 0x7FF) | (mips ? high | (mips & 0x1FFFF000) : 0);  // (levels not packed)
+}
+
+// ---- the button prompts ----
+// The game's icons of the controller's buttons are the Xbox's. For a PlayStation
+// controller their headers are pointed at that one's, and back for another controller.
+// The pictures stay in memory for the session (1 MiB): the change is only the headers'.
+Pack g_buttons{"PlayStation button prompts"};
+std::unordered_map<const Entry*, uint32_t> g_buttonPictures;  // their places
+struct Button {
+  uint32_t xbox[6], playStation[6];  // fetch constants
+};
+std::unordered_map<uint32_t, Button> g_shownButtons;  // by the D3D header's address
+std::atomic<bool> g_playStation{false};               // wanted
+std::atomic<bool> g_playStationShown{false};
+
+void ShowButton(uint32_t header, const Button& b, bool playStation) {
+  for (int i = 0; i < 6; i++) rt::St32(header + 28 + 4 * i, (playStation ? b.playStation : b.xbox)[i]);
+}
+
+// A texture the game has just made: whether it is one of its button icons.
+bool GiveButton(uint32_t header, uint32_t name, uint32_t pack, uint32_t width, uint32_t height) {
+  const Entry* e = Find(g_buttons, name, pack);
+  if (!e || e->gameWidth != width || e->gameHeight != height) return false;
+  Button b;
+  for (int i = 0; i < 6; i++) b.playStation[i] = b.xbox[i] = rt::Ld32(header + 28 + 4 * i);
+  if ((b.xbox[0] & 3) != 2 || ((b.xbox[5] >> 9) & 3) != 1) return false;  // (not a 2D texture)
+  uint32_t& addr = g_buttonPictures[e];
+  if (!addr) addr = Load(g_buttons, *e, PictureBytes(*e));
+  if (!addr) return false;
+  PointAt(b.playStation, *e, addr);
+  b.playStation[3] = (b.playStation[3] & ~0x1FFEu) | 0x688 << 1;  // (red, green, blue, alpha: DXT5's order)
+  g_shownButtons[header] = b;
+  if (g_playStationShown) ShowButton(header, b, true);
+  return true;
+}
+
 void Drop(uint32_t header) {
   auto it = g_pictures.find(header);
   if (it == g_pictures.end()) return;
@@ -280,8 +359,10 @@ void Give(uint32_t texture) {
   if (!header) return;
   std::lock_guard<std::mutex> l(g_mu);
   Drop(header);
+  g_shownButtons.erase(header);
   const uint32_t owner = rt::Ld32(texture + 76), name = rt::Ld32(texture + 12);
   const uint32_t width = rt::Ld16(texture + 40), height = rt::Ld16(texture + 42);
+  if (GiveButton(header, name, owner ? rt::Ld32(owner + 16) : 0, width, height)) return;
   for (Pack& p : g_packs) {
     if (p.entries.empty()) continue;
     const Entry* e = Find(p, name, owner ? rt::Ld32(owner + 16) : 0);
@@ -290,38 +371,15 @@ void Give(uint32_t texture) {
     for (int i = 0; i < 6; i++) fetch[i] = rt::Ld32(header + 28 + 4 * i);
     if ((fetch[0] & 3) != 2 || ((fetch[5] >> 9) & 3) != 1) return;  // (not a 2D texture)
 
-    const uint32_t block = e->format == kDxt5 ? 16 : 8;
-    uint32_t bytes = LevelBytes(e->width, e->height, block, true);
-    for (uint32_t i = 1; i < e->levels; i++) bytes += LevelBytes(e->width >> i, e->height >> i, block, false);
+    const uint32_t bytes = PictureBytes(*e);
     if (g_bytes + bytes > kMaxBytes || p.bytes + bytes > p.most) {
       static int told = 0;
       if (told++ < 8) PS_LOG("mods", "%s: no room for %08X (%u KiB), the game's own stays", p.title, name, bytes >> 10);
       return;
     }
-    std::vector<uint8_t> data;
-    if (!ReadPicture(p, *e, data)) {
-      PS_LOG("mods", "%s: picture %08X is damaged", p.title, name);
-      return;
-    }
-    const uint32_t addr = rt::AllocTop(bytes);
+    const uint32_t addr = Load(p, *e, bytes);
     if (!addr) return;
-    rt::WatchHostWrite(addr, bytes);
-    uint32_t at = addr, mips = 0;
-    const uint8_t* src = data.data();
-    for (uint32_t i = 0; i < e->levels; i++) {
-      const uint32_t w = std::max(e->width >> i, 1), h = std::max(e->height >> i, 1);
-      const uint32_t row = Blocks(w) * block, step = RowBytes(w, block, !i);
-      if (i == 1) mips = at;
-      for (uint32_t y = 0; y < Blocks(h); y++, src += row) memcpy(rt::Host(at + y * step), src, row);
-      at += LevelBytes(w, h, block, !i);
-    }
-
-    // The fetch constant: the picture's place, size, levels and format; the game's
-    // filters, wrapping and channel order stay.
-    const uint32_t high = fetch[1] & 0xE0000000;
-    fetch[0] = (fetch[0] & 0x003FFFFF) | (AlignUp(e->width, 32) / 32) << 22;  // (the top bit: not tiled)
-    fetch[1] = high | (addr & 0x1FFFF000) | (fetch[1] & 0xF00) | e->format;   // (byte order as it is)
-    fetch[2] = (e->width - 1u) | (e->height - 1u) << 13;
+    PointAt(fetch, *e, addr);
     if (e->format == kAlphaOnly) {  // white, and the picture's only channel as alpha
       uint32_t from = (fetch[3] >> 1) & 0xFFF, to = 0;
       for (int c = 0; c < 12; c += 3) {
@@ -330,8 +388,6 @@ void Give(uint32_t texture) {
       }
       fetch[3] = (fetch[3] & ~0x1FFEu) | to << 1;
     }
-    fetch[4] = (fetch[4] & ~0x3FCu) | (e->levels - 1u) << 6;
-    fetch[5] = (fetch[5] & 0x7FF) | (mips ? high | (mips & 0x1FFFF000) : 0);  // (levels not packed)
     for (int i = 0; i < 6; i++) rt::St32(header + 28 + 4 * i, fetch[i]);
 
     g_pictures[header] = {addr, bytes, &p};
@@ -346,7 +402,7 @@ void Give(uint32_t texture) {
   }
 }
 
-bool On() { return !g_packs[0].entries.empty() || !g_packs[1].entries.empty(); }
+bool On() { return !g_packs[0].entries.empty() || !g_packs[1].entries.empty() || !g_buttons.entries.empty(); }
 
 }  // namespace
 
@@ -359,6 +415,27 @@ void rt::SetHdTextures(const std::string& uiPack, const std::string& liveriesPac
   Open(g_packs[1], liveriesPack);
 }
 
+void rt::SetButtonPrompts(const std::string& pack) {
+  std::lock_guard<std::mutex> l(g_mu);
+  g_shownButtons.clear();
+  g_buttonPictures.clear();
+  g_playStationShown = g_playStation.load();
+  Open(g_buttons, pack);
+}
+
+void rt::ShowPlayStationPrompts(bool on) { g_playStation = on; }
+
+void rt::ButtonPromptsFrame() {
+  const bool on = g_playStation;
+  if (on == g_playStationShown) return;
+  constexpr uint32_t kFrameFlag = 0x82C31FCC;  // RenderThread has a frame (waits.cpp): it reads the headers
+  if (rt::Atom32(kFrameFlag).load(std::memory_order_acquire)) return;
+  std::lock_guard<std::mutex> l(g_mu);
+  g_playStationShown = on;
+  for (const auto& [header, b] : g_shownButtons) ShowButton(header, b, on);
+  PS_INFO("input", "the game's button prompts: %s (%zu)", on ? "PlayStation" : "Xbox", g_shownButtons.size());
+}
+
 PPC_FUNC_IMPL(__imp__sub_8225CA90);
 PPC_FUNC(sub_8225CA90) {
   const uint32_t texture = ctx.r3.u32;
@@ -369,6 +446,10 @@ PPC_FUNC(sub_8225CA90) {
 PPC_FUNC_IMPL(__imp__sub_8225CC78);
 PPC_FUNC(sub_8225CC78) {
   const uint32_t platform = rt::Ld32(ctx.r3.u32), header = platform ? rt::Ld32(platform + 24) : 0;
+  if (header && On()) {  // (before the game gives it back: no change to it after that)
+    std::lock_guard<std::mutex> l(g_mu);
+    g_shownButtons.erase(header);
+  }
   __imp__sub_8225CC78(ctx, base);  // (waits until the GPU is done with it)
   if (header && On()) {
     std::lock_guard<std::mutex> l(g_mu);
@@ -384,6 +465,23 @@ static const bool g_fromEnvironment = [] {
   const std::string s = "," + std::string(e) + ",", dir = d ? d : "assets/mods";
   rt::SetHdTextures(s.find(",hdui,") != s.npos ? dir + "/hdui.pak" : "",
                     s.find(",hdliveries,") != s.npos ? dir + "/hdliveries.pak" : "");
+  return true;
+}();
+// PS_BUTTONS="<seconds>:<1 PlayStation, 0 Xbox>,...": the prompts (out/mods/psbuttons.pak).
+static const bool g_buttonsFromEnvironment = [] {
+  const char* e = getenv("PS_BUTTONS");
+  if (!e) return false;
+  rt::SetButtonPrompts("out/mods/psbuttons.pak");
+  std::thread([s = std::string(e)] {
+    const auto start = std::chrono::steady_clock::now();
+    for (size_t at = 0; at < s.size();) {
+      const size_t end = std::min(s.find(',', at), s.size()), colon = s.find(':', at);
+      if (colon >= end) break;
+      std::this_thread::sleep_until(start + std::chrono::seconds(atoi(s.c_str() + at)));
+      rt::ShowPlayStationPrompts(s[colon + 1] == '1');
+      at = end + 1;
+    }
+  }).detach();
   return true;
 }();
 #endif

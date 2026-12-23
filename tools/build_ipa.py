@@ -14,7 +14,8 @@ Each step is skipped while what it makes is newer than what it reads:
   4. tools/recomp.py: the game's code recompiled to C++ (out/recomp/ppc)
   5. tools/build_guest.py: that code compiled for arm64 (out/guest/ios/libguest.a)
   6. tools/build_ffmpeg.py: FFmpeg's XMA decoder (out/ffmpeg/ios/libffxma.a)
-  7. tools/gen_textures.py: the HD UI and HD Liveries packs (out/mods)
+  7. tools/gen_textures.py: the HD UI and HD Liveries packs (out/mods), and
+     tools/gen_buttons.py: the PlayStation button prompts
   8. the app (src/), linked with those, and packed into the IPA
 """
 import argparse
@@ -318,6 +319,7 @@ def main():
     tool("build_ffmpeg.py", tc, "--target", "ios")
     step(7, "HD texture packs")
     tool("gen_textures.py", tc)
+    tool("gen_buttons.py", tc)
     step(8, "the app")
     builds_dir = os.path.join(ROOT, "builds")
     os.makedirs(builds_dir, exist_ok=True)
@@ -361,7 +363,7 @@ def main():
     shutil.copy(os.path.join(assets, "hero.png"), os.path.join(app_dir, "hero.png"))  # the launcher's hero image
     for svg in glob.glob(os.path.join(assets, "icons", "*.svg")):  # the touch controls' icons
         shutil.copy(svg, os.path.join(app_dir, os.path.basename(svg)))
-    for name in ("hdui.pak", "hdliveries.pak"):  # the HD texture mods (tools/gen_textures.py)
+    for name in ("hdui.pak", "hdliveries.pak", "psbuttons.pak"):  # tools/gen_textures.py, gen_buttons.py
         shutil.copy(os.path.join(ROOT, "out", "mods", name), os.path.join(app_dir, name))
     # the shaders and pipelines the game uses, built at its first start (tools/pipeline_list.py)
     tool("pipeline_list.py", tc, "build")

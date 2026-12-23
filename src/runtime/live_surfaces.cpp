@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include "hd_textures.h"
 #include "reflections.h"
 #include "rt.h"
 #include "shadow.h"
@@ -180,6 +181,7 @@ PPC_FUNC(sub_8225D5C0) {
   if ((g_wanted.load(std::memory_order_relaxed) || g_releasing.load(std::memory_order_relaxed)) &&
       rt::Atom32(kFrameFlag).load(std::memory_order_acquire) == 0)
     Work(ctx);
+  rt::ButtonPromptsFrame();
   __imp__sub_8225D5C0(ctx, base);
 }
 

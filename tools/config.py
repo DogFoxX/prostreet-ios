@@ -23,7 +23,7 @@ FFMPEG_URL = "https://github.com/FFmpeg/FFmpeg.git"
 PATHS = {
     "game.iso": ("the US Xbox 360 disc image (.iso)", None),
     "game.tu2": ("Title Update 2 (TU2.zip, or the TU package itself)", None),
-    "mods": ("the folder with the HD UI and HD Liveries downloads", None),
+    "mods": ("the folder with the HD UI, HD Liveries and PlayStation 3 Buttons downloads", None),
     "toolchains.ios_sdk": ("the iPhoneOS SDK", "SDKSettings.json"),
     "toolchains.xenonrecomp": ("the XenonRecomp clone", "XenonRecomp"),
     "toolchains.ffmpeg": ("the FFmpeg clone", "configure"),

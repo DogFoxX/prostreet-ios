@@ -8,10 +8,11 @@ game:
   # Title Update 2: a zip with the title-update packages, or the package for the US disc itself.
   tu2: D:/ProStreet/TU2.zip
 
-# The folder with the HD texture mods' downloads, as they came (built into the app's HD packs):
+# The folder with the texture mods' downloads, as they came (built into the app's packs):
 #   HD UI (nfsmods.xyz/mod/3651): its zip
 #   HD Liveries (nfsmods.xyz/mod/4498): the archive its download link gives (.zip, .rar or .7z),
 #   or the folder it unpacks to; its 2048 set is used
+#   PlayStation 3 Buttons (nfsmods.xyz/mod/2445): its zip
 mods: D:/ProStreet/mods
 
 toolchains:

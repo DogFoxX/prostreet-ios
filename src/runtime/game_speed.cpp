@@ -10,6 +10,7 @@
 #include <functional>
 
 #include "cheats.h"
+#include "hd_textures.h"
 #include "game_speed.h"
 #include "rt.h"
 
@@ -40,4 +41,5 @@ void PsGameTicks(PPCRegister& r30) {
   g_frames++;
   rt::LatMark('T');
   rt::CheatsFrame();
+  rt::ButtonPromptsFrame();
 }

@@ -57,11 +57,13 @@ That makes `toolchain/sdk/iPhoneOS27.2.sdk`.
   `45410822`, Media ID `23801945`), dumped from your own disc.
 - **Title Update 2**: `TU2.zip` with the title-update packages, or just the package for the
   US disc.
-- **A mods folder** with the downloads of the two HD texture mods, as they come:
+- **A mods folder** with the downloads of these texture mods, as they come:
   - HD UI, from [nfsmods.xyz/mod/3651](https://nfsmods.xyz/mod/3651): its zip.
   - HD Liveries, from [nfsmods.xyz/mod/4498](https://nfsmods.xyz/mod/4498). That page's zip
     only holds a link to the real download. Put the archive the link gives (or the folder it
     unpacks to) in the mods folder. Its `2048` set is used.
+  - PlayStation 3 Buttons, from [nfsmods.xyz/mod/2445](https://nfsmods.xyz/mod/2445): its zip.
+    Its `COLOR` set is used for the button prompts of PlayStation controllers.
 
   The build finds them by what's inside, so their file names don't matter. Other files in
   the folder are left alone.
@@ -107,7 +109,8 @@ The steps, in order:
 4. `tools/recomp.py`: the program recompiled to C++, in `out/recomp/ppc`
 5. `tools/build_guest.py`: that code compiled for arm64
 6. `tools/build_ffmpeg.py`: FFmpeg's XMA decoder
-7. `tools/gen_textures.py`: the HD UI and HD Liveries packs, to `out/mods`
+7. `tools/gen_textures.py`: the HD UI and HD Liveries packs, and `tools/gen_buttons.py`: the
+   PlayStation button prompts, to `out/mods`
 8. The app, linked and packed into the IPA, with the shader list `tools/pipeline_list.py` makes
 
 The app builds the game's shaders before the game starts, from a list (`assets/pipelines.txt`). What

@@ -144,5 +144,7 @@ car and career databases, applied in memory as the game loads them (`src/runtime
 `mods_data.cpp`), or a hook in its code. The HD UI and HD Liveries mods replace the game's
 textures with higher-resolution versions as the game makes them
 (`src/runtime/hd_textures.cpp`), from packs that the build makes from the mods' downloads.
+The game's button prompts change the same way, whenever the controller in use changes: the
+PlayStation's for a PlayStation controller, the game's own for any other.
 The cheats (`src/runtime/cheats.cpp`) are hooks in the game's routines. Every mod
 credits its author and links to its page, in the launcher.
