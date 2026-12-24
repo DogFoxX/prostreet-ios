@@ -144,7 +144,7 @@ static NSString* g_frameRateShown = @"30";
 // Gyro steering's Max. Rotation and Deadzone (degrees), read at each reading; and its last steering,
 // for the roll overlay.
 static std::atomic<float> g_gyroMax{45}, g_gyroDeadzone{0.2f}, g_gyroShown{0};
-static const CGFloat kGearDimmed = 0.4;      // the gear, once the quit hint has gone
+static const CGFloat kGearDimmed = 0.4;      // the gear, 5 s after it came up
 
 static NSString* ThermalName() {
   switch (NSProcessInfo.processInfo.thermalState) {
@@ -1029,7 +1029,7 @@ static void LogController(const char* what, GCController* c) {
 // can change while playing. A choice is saved and takes effect from the next
 // frame (`apply` gets which one).
 
-// A message over the game (hold-to-quit, the quit hint, the heat warning, the
+// A message over the game (hold-to-quit, the heat warning, the
 // load screen): the overlay background at `opacity`, rounded, with `content`
 // inside the margins.
 // The in-game menu's Reflections and Shadows: as the launcher's Display tab has them.
@@ -1053,6 +1053,31 @@ static BOOL PadConnected() {
   for (GCController* c in GCController.controllers)
     if (c.extendedGamepad) return YES;
   return NO;
+}
+
+static const CFTimeInterval kStartFade = 0.5, kStartMessage = 3;  // the start message: each fade, and between them
+
+// "Hold [View] + [Menu] to quit the game", with the connected controller's icons (Xbox's without one).
+static NSAttributedString* HoldToQuitText() {
+  UIFont* font = [UIFont systemFontOfSize:17];
+  NSDictionary* attrs = @{NSFontAttributeName : font, NSForegroundColorAttributeName : UIColor.whiteColor};
+  NSMutableAttributedString* text = [[NSMutableAttributedString alloc] initWithString:@"Hold " attributes:attrs];
+  auto icon = ^(NSString* control, NSString* fallback) {
+    UIImage* img = PSPadGlyph(control, font.pointSize * 1.15);
+    if (!img) {
+      [text appendAttributedString:[[NSAttributedString alloc] initWithString:fallback attributes:attrs]];
+      return;
+    }
+    NSTextAttachment* a = [NSTextAttachment new];
+    a.image = img;
+    a.bounds = CGRectMake(0, (font.capHeight - img.size.height) / 2, img.size.width, img.size.height);  // centred on the capitals
+    [text appendAttributedString:[NSAttributedString attributedStringWithAttachment:a]];
+  };
+  icon(@"view", PSPadPlayStationTitle(@"view") ?: @"View");
+  [text appendAttributedString:[[NSAttributedString alloc] initWithString:@" + " attributes:attrs]];
+  icon(@"menu", PSPadPlayStationTitle(@"menu") ?: @"Menu");
+  [text appendAttributedString:[[NSAttributedString alloc] initWithString:@" to quit the game" attributes:attrs]];
+  return text;
 }
 
 static UIView* PSMessageBox(UIView* content, UIEdgeInsets m, CGFloat opacity) {
@@ -1093,7 +1118,7 @@ static UIView* PSMessageBox(UIView* content, UIEdgeInsets m, CGFloat opacity) {
 // The gear's place and size, at the screen's left edge: the top of the touch driving controls' column, whether or not
 // those show.
 - (void)placeGear:(CGPoint)center size:(CGFloat)size;
-@property(nonatomic) BOOL dimmed;  // the gear at kGearDimmed while the menu is closed (after the quit hint)
+@property(nonatomic) BOOL dimmed;  // the gear at kGearDimmed while the menu is closed (5 s after it came up)
 @end
 
 static const CGFloat kGearSize = 40;  // (44, the usual touch target, less 10%)
@@ -1998,9 +2023,16 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   CFTimeInterval _holdStart;  // Select + Start held since (0 = not held)
   UIView* _quitNotice;
   UIProgressView* _quitProgress;
-  UIView* _quitHint;  // "Hold [select] + [start] to quit", for 5 s from the first frame
+  UIView *_startMessage, *_startContent;  // the start message: black over everything, and what is on it
+  rt::Startup _startUntil;             // how far the game's start is to be for it to go (Loading: any)
+  CFTimeInterval _startShown, _startReady;  // seconds it has been there, and since the game got that far
+  uint64_t _startReadyFrames;
+  BOOL _startLeaving;                  // it fades out
+  BOOL _startSkipWatch;                // Skip Start Screen with the startup videos on: it comes (back) after those
+  dispatch_semaphore_t _startGone;     // the game's boot waits for it to go
+  CFTimeInterval _lastTick;
   UIView* _quitAsk;   // "Are you sure you want to quit?", from the in-game menu's Quit Game
-  UIStackView* _toasts;  // the messages under the gear, top to bottom (quit hint or hold-to-quit)
+  UIStackView* _toasts;  // the messages under the gear, top to bottom (hold-to-quit)
   UIView* _heatWarning;  // "Temperature Warning" at the bottom, while the device is throttling
   NSString* _frameRateNote;   // the frame rate in use and its caps, as last logged (applyFrameRate)
   NSInteger _heatCap;        // the frame rate the heat holds the game to (0: none lower than the limit)
@@ -2160,64 +2192,130 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   _loadBox = nil;
 }
 
-// "Quit game" hint (DESIGN.md): "Hold [View] + [Menu] to quit" at the top
-// middle for 5 seconds once the game shows its first frame (after the pipeline
-// load screen). The controller icons are sized to the text.
-- (void)showQuitHint {
-  if (_quitHint || _quitNotice) return;
-  if (!PadConnected()) {  // (only with a controller: the gear still dims when it would have gone)
-    __weak PSGame* weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-      PSGame* me = weakSelf;
-      if (me && !me->_quitHint) me->_menu.dimmed = YES;
-    });
-    return;
+// Start message (DESIGN.md): "best experienced with a controller" and how to quit, white on black over all of
+// the screen. `until`: it also covers the game until its start is that far (Loading: it doesn't wait for the game).
+- (void)showStartMessage:(rt::Startup)until {
+  [self removeStartMessage];
+  UIView* cover = [[UIView alloc] initWithFrame:self.view.bounds];  // (it takes the touches too)
+  cover.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  cover.backgroundColor = UIColor.blackColor;
+  UIImageView* controller = [[UIImageView alloc] initWithImage:PSSvgImageOfHeight(@"controller", 98)];
+  controller.tintColor = UIColor.whiteColor;
+  UILabel* best = [UILabel new];
+  best.text = @"This game is best experienced with a controller";
+  best.font = [UIFont systemFontOfSize:22 weight:UIFontWeightBold];
+  best.textColor = UIColor.whiteColor;
+  best.textAlignment = NSTextAlignmentCenter;
+  best.adjustsFontSizeToFitWidth = YES;
+  UILabel* hold = [UILabel new];
+  hold.textAlignment = NSTextAlignmentCenter;
+  __weak UILabel* weakHold = hold;
+  PSPadKeepIcon(hold, ^{ weakHold.attributedText = HoldToQuitText(); });
+  UIStackView* content = [[UIStackView alloc] initWithArrangedSubviews:@[ controller, best, hold ]];
+  content.axis = UILayoutConstraintAxisVertical;
+  content.alignment = UIStackViewAlignmentCenter;
+  [content setCustomSpacing:24 afterView:controller];
+  [content setCustomSpacing:12 afterView:best];
+  if (PSSettings.shared.skipStartupVideos || PSSettings.shared.skipStartScreen) {  // "Loading" and the system's spinner
+    UILabel* loading = [UILabel new];
+    loading.text = @"Loading";
+    loading.font = [UIFont systemFontOfSize:17];
+    loading.textColor = UIColor.whiteColor;
+    UIActivityIndicatorView* spinner =
+        [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    spinner.color = UIColor.whiteColor;
+    [spinner startAnimating];
+    UIStackView* row = [[UIStackView alloc] initWithArrangedSubviews:@[ loading, spinner ]];
+    row.alignment = UIStackViewAlignmentCenter;
+    row.spacing = 8;
+    [content addArrangedSubview:row];
+    [content setCustomSpacing:24 afterView:hold];
   }
-  UIFont* font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];  // (the quit notice's)
-  NSDictionary* attrs = @{NSFontAttributeName : font, NSForegroundColorAttributeName : UIColor.whiteColor};
-  NSMutableAttributedString* text = [[NSMutableAttributedString alloc] initWithString:@"Hold " attributes:attrs];
-  auto icon = ^(NSString* control, NSString* fallback) {
-    UIImage* img = PSPadGlyph(control, font.pointSize * 1.15);
-    if (!img) {
-      [text appendAttributedString:[[NSAttributedString alloc] initWithString:fallback attributes:attrs]];
-      return;
+  content.translatesAutoresizingMaskIntoConstraints = NO;
+  [cover addSubview:content];
+  [NSLayoutConstraint activateConstraints:@[
+    [content.centerXAnchor constraintEqualToAnchor:cover.centerXAnchor],
+    [content.centerYAnchor constraintEqualToAnchor:cover.centerYAnchor],
+    [content.widthAnchor constraintLessThanOrEqualToAnchor:cover.widthAnchor constant:-80],
+  ]];
+  [self.view insertSubview:cover belowSubview:_toasts];  // (hold-to-quit shows over it)
+  _startMessage = cover;
+  _startContent = content;
+  _startUntil = until;
+  _startShown = _startReady = 0;
+  _menu.available = NO;
+  if (until != rt::Startup::Loading) {  // what is pressed or heard behind it isn't the player's
+    [_touch releaseAll];
+    GivePads(PadsTo::App);
+    PSAudioMute(true);
+  }
+  PS_LOG("app", "start message%s", until == rt::Startup::Loading ? "" : ", over the game as it starts");
+  content.alpha = 0;
+  [UIView animateWithDuration:kStartFade animations:^{ content.alpha = 1; }];
+}
+
+// Each refresh: whether the start message has been there long enough. (Counted here, so not while the app is
+// in the background.)
+- (void)startMessageTick:(CFTimeInterval)elapsed frames:(uint64_t)frames {
+  if (_startSkipWatch && rt::StartScreenTime()) {  // the startup videos are over: the Start screen is next, and skipped
+    _startSkipWatch = NO;
+    [self showStartMessage:rt::Startup::Beyond];
+  }
+  if (!_startMessage || _startLeaving) return;
+  elapsed = std::clamp(elapsed, 0.0, 0.1);
+  _startShown += elapsed;
+  if (_startUntil != rt::Startup::Loading) {
+    if (rt::StartupReached() < _startUntil) {
+      if (_startShown < 60) return;
+      PS_LOG("app", "error: the start message waited too long for the game");
+    } else {  // what it waited for is there; a moment more, for it to be drawn
+      if (_startReady == 0) _startReadyFrames = frames;
+      _startReady += elapsed;
+      if (_startReady < 0.4 || frames < _startReadyFrames + 3) return;
     }
-    NSTextAttachment* a = [NSTextAttachment new];
-    a.image = img;
-    a.bounds = CGRectMake(0, (font.capHeight - img.size.height) / 2, img.size.width, img.size.height);  // centred on the capitals
-    [text appendAttributedString:[NSAttributedString attributedStringWithAttachment:a]];
-  };
-  icon(@"view", PSPadPlayStationTitle(@"view") ?: @"Select");
-  [text appendAttributedString:[[NSAttributedString alloc] initWithString:@" + " attributes:attrs]];
-  icon(@"menu", PSPadPlayStationTitle(@"menu") ?: @"Start");
-  [text appendAttributedString:[[NSAttributedString alloc] initWithString:@" to quit" attributes:attrs]];
-  UILabel* label = [UILabel new];
-  label.attributedText = text;
-  label.textAlignment = NSTextAlignmentCenter;
-  UIView* box = PSMessageBox(label, UIEdgeInsetsMake(8, 16, 8, 16), 1);
-  box.userInteractionEnabled = NO;
-  [_toasts insertArrangedSubview:box atIndex:0];
-  _quitHint = box;
-  box.alpha = 0;
-  [UIView animateWithDuration:0.2 animations:^{ box.alpha = 1; }];
+  }
+  if (_startShown < kStartFade + kStartMessage) return;
+  _startLeaving = YES;
+  UIView *cover = _startMessage, *content = _startContent;
+  const BOOL over = _startUntil != rt::Startup::Loading;
+  __weak PSGame* weakSelf = self;
+  [UIView animateWithDuration:kStartFade
+      animations:^{ content.alpha = 0; }
+      completion:^(BOOL) {
+        PSGame* me = weakSelf;
+        if (!me || me->_startMessage != cover) return;
+        if (!over) return [me removeStartMessage];
+        PSAudioMute(false);
+        [UIView animateWithDuration:0.3
+            animations:^{ cover.alpha = 0; }
+            completion:^(BOOL) {
+              PSGame* self2 = weakSelf;
+              if (self2 && self2->_startMessage == cover) [self2 removeStartMessage];
+            }];
+      }];
+}
+
+// Gone at once; the game is the player's again, or starts now if it waited for this.
+- (void)removeStartMessage {
+  if (_startMessage && _startUntil != rt::Startup::Loading) {
+    PSAudioMute(false);
+    GivePads(PadsTo::GameOnceLetGo);
+  }
+  [_startMessage removeFromSuperview];
+  _startMessage = _startContent = nil;
+  _startLeaving = NO;
+  if (_startGone) dispatch_semaphore_signal(_startGone);
+  _startGone = nil;
+}
+
+// The gear shows once the game does, and stays out of the way (dimmed) after 5 seconds.
+- (void)showGear {
+  _menu.available = YES;
   __weak PSGame* weakSelf = self;
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
     PSGame* me = weakSelf;
-    if (me && me->_quitHint == box) [me hideQuitHint];
+    if (me) me->_menu.dimmed = YES;
   });
-}
-
-- (void)hideQuitHintNow {
-  if (_quitHint) [self hideQuitHint];
-}
-
-- (void)hideQuitHint {
-  UIView* box = _quitHint;
-  _quitHint = nil;
-  _menu.dimmed = YES;  // (from now on the gear stays out of the way)
-  [UIView animateWithDuration:0.3
-      animations:^{ box.alpha = 0; }
-      completion:^(BOOL) { [box removeFromSuperview]; }];
 }
 
 // Quit Game in the in-game menu (DESIGN.md): asks first, in the middle of the screen. The menu is
@@ -2281,7 +2379,6 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
 // with a progress bar for the 3-second hold.
 - (void)showQuitNotice {
   if (_quitNotice) return;
-  if (_quitHint) [self hideQuitHint];  // (the notice takes its place)
   UILabel* text = [UILabel new];
   text.text = @"Keep holding to quit game";
   text.textColor = UIColor.whiteColor;
@@ -2455,13 +2552,11 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
     WatchController(c);
     RefreshPads();
   }]];
-  __weak PSGame* weakQuitSelf = self;
   [_observers addObject:[NSNotificationCenter.defaultCenter addObserverForName:GCControllerDidDisconnectNotification
                                                                          object:nil queue:nil
                                                                      usingBlock:^(NSNotification* n) {
     GCController* c = n.object;
     PS_LOG("input", "controller disconnected: %s", c.vendorName.UTF8String ?: "unnamed");
-    if (!PadConnected()) [weakQuitSelf hideQuitHintNow];  // (it is only for a controller)
     for (PSRumbleMotor* m in [g_rumbleMotors objectForKey:c]) [m stop];
     [g_rumbleMotors removeObjectForKey:c];
     RefreshPads();
@@ -2566,6 +2661,18 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
 
     std::string err;
     PSSettings* st = PSSettings.shared;
+    // The start message. With the startup videos skipped the game starts behind it, and it goes once what is
+    // skipped is over; else it comes first, and again over the Start screen if only that is skipped.
+    __block dispatch_semaphore_t gone = nil;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+      if (self->_quitting) return;
+      [self showStartMessage:!st.skipStartupVideos ? rt::Startup::Loading
+                             : st.skipStartScreen  ? rt::Startup::Beyond
+                                                   : rt::Startup::StartScreen];
+      if (!st.skipStartupVideos) gone = self->_startGone = dispatch_semaphore_create(0);
+    });
+    if (gone) dispatch_semaphore_wait(gone, DISPATCH_TIME_FOREVER);  // (also signalled when quitting)
+    if (self->_quitting) return;
     rt::SetReflectionSettings(uint32_t(st.reflectionScale), uint32_t(st.performance.reflectionRate));
     rt::GpuSetEfficientUpTo(uint32_t(st.performance.ecoresUpTo));
     rt::SetShadowQuality(uint32_t(st.shadowQuality));
@@ -2573,6 +2680,8 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
     rt::SetMotionBlur(st.motionBlur);
     rt::SetMovieSkips(st.skipStartupVideos, st.skipCareerVideos);
     rt::SetSkipStartScreen(st.skipStartScreen);
+    if (st.skipStartScreen && !st.skipStartupVideos)
+      dispatch_async(dispatch_get_main_queue(), ^{ self->_startSkipWatch = !self->_quitting; });
     {  // Built-in mods
       rt::ModChoice mods;
       if ([st.handlingMod isEqualToString:@"noob"]) mods.handling = rt::Handling::NoobsOverhaul;
@@ -2652,6 +2761,8 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
     dispatch_async(dispatch_get_main_queue(), ^{
       if (self->_quitting) return;
       if (!ok) {
+        self->_startSkipWatch = NO;
+        [self removeStartMessage];
         self->_status.text = [NSString stringWithFormat:@"The game could not start: %@", PSNS(err)];
         self->_status.hidden = NO;
       }
@@ -2907,16 +3018,15 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   gpu::MetalPresentStats st = gpu::GetMetalStats();
   if (st.frames != _shownFrames) {
     if (!_firstFrame) _status.hidden = YES;
-    if (!_firstFrame && !_quitting) {
-      _menu.available = YES;
-      [self showQuitHint];
-    }
     _firstFrame = YES;
     // (several since the last call, when the link runs as slowly as the game)
     for (uint64_t n = std::min<uint64_t>(st.frames - _shownFrames, 4); n; n--)
       [_overlay frameRendered:l.targetTimestamp - l.timestamp];
     _shownFrames = st.frames;
   }
+  [self startMessageTick:_lastTick > 0 ? l.timestamp - _lastTick : 0 frames:st.frames];
+  _lastTick = l.timestamp;
+  if (_firstFrame && !_quitting && !_startMessage && !_menu.available) [self showGear];
   if (_running) [self judgeMatch:st at:l.timestamp];
   if (_running && !_quitting) [_keyboard tickWithPad:PadConnected()];
   if (_running && !_quitting) {
@@ -3171,7 +3281,8 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   _toasts = nil;
   [_heatWarning removeFromSuperview];
   _heatWarning = nil;
-  _quitHint = nil;
+  _startSkipWatch = NO;
+  [self removeStartMessage];
   [_quitAsk removeFromSuperview];
   _quitAsk = nil;
   for (id o in _observers) [NSNotificationCenter.defaultCenter removeObserver:o];

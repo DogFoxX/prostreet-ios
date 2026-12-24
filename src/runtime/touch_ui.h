@@ -59,6 +59,14 @@ void KeyboardCancel();
 // Skip Start Screen: its START is pressed by itself, once a session. Before boot.
 void SetSkipStartScreen(bool on);
 
+// How far the game's start is, for what the app shows over it. Any thread.
+enum class Startup {
+  Loading,      // nothing yet, or the startup videos
+  StartScreen,  // the Start screen is there and takes input (or another screen that waits for the player before it)
+  Beyond,       // a screen after the Start screen that takes input: a message, a menu
+};
+Startup StartupReached();
+
 // While on, a race that is driven goes to the game's own pause screen (START is pressed for it), also
 // one that only starts then. Nothing happens in the menus, and turning it off leaves the race paused.
 // For what the app shows over the game with the controller taken from it (Remap Controls). Any thread.

@@ -932,6 +932,34 @@ void SkipStartScreen(uint32_t engine) {
   Press(kPadStart, 0);
 }
 
+// ---- how far the start is ----
+
+std::atomic<Startup> g_startup{Startup::Loading};
+
+void NoteStartup(uint32_t engine) {
+  const Startup was = g_startup.load(std::memory_order_relaxed);
+  if (was == Startup::Beyond) return;
+  static bool seen = false;  // (the Start screen)
+  if (was == Startup::Loading) seen = false;
+  bool splash = false, waits = false;
+  std::string names;
+  for (uint32_t p = Ld32(engine + 0xE0); p; p = Ld32(p + 4)) {
+    const std::string name = PackageName(p);
+    if (name == "Splash.fng") splash = true;
+    if (TakesInput(p) && !IsMovie(p)) waits = true, names += " " + name;
+  }
+  if (waits && !splash) {  // "Loading <alias>" and the like close by themselves: there is nothing to press
+    const Front f = LookAtFront(engine);
+    waits = !f.targets.empty() || !f.prompts.empty();
+  }
+  if (!waits) return;
+  const Startup now = seen && !splash ? Startup::Beyond : Startup::StartScreen;
+  seen |= splash;
+  if (now == was) return;
+  g_startup = now;
+  PS_LOG("touch", "start: %s (%s )", now == Startup::Beyond ? "past the Start screen" : "a screen waits for the player", names.c_str());
+}
+
 // ---- the game's keyboard ----
 
 // Object 82B587B4: the text being typed; +0x27C its box: +4 what kind of text, +8 the
@@ -1172,6 +1200,8 @@ void SetSkipStartScreen(bool on) {
   if (on) PS_LOG("touch", "skip start screen: on");
 }
 
+Startup StartupReached() { return g_startup.load(std::memory_order_relaxed); }
+
 bool Driving() { return g_driving.load(std::memory_order_relaxed); }
 
 void HoldRacePaused(bool on) { g_holdPaused = on; }
@@ -1189,6 +1219,7 @@ void TouchReset() {
   g_buttons = 0;
   g_ownPad = g_tapped = false;
   g_skipStart = false;
+  g_startup = Startup::Loading;
   g_step = Step::None;
   g_inUpdate = false;
 }
@@ -1270,6 +1301,7 @@ PPC_FUNC(sub_824D36B8) {
     if (!looked && Clock::now() - changed > std::chrono::milliseconds(1500)) looked = true, LogFront(LookAtFront(engine));
   }
   SkipStartScreen(engine);
+  NoteStartup(engine);
   KeyboardFrame(engine);
   NoteDriving(engine);
   PauseIfHeld();
