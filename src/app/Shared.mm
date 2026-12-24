@@ -232,6 +232,12 @@ static NSDictionary* TouchLayouts(NSDictionary* saved) {
   }
   return all;
 }
+static NSDictionary* TouchScales(NSDictionary* saved) {
+  NSMutableDictionary* all = [NSMutableDictionary dictionary];
+  for (const char* id : touch::kItemIds)
+    if (NSNumber* own = saved[@(id)]; [own isKindOfClass:NSNumber.class] && own.doubleValue > 0) all[@(id)] = own;
+  return all;
+}
 
 + (instancetype)shared {
   static PSSettings* s;
@@ -361,7 +367,9 @@ static NSDictionary* TouchLayouts(NSDictionary* saved) {
       if ([d[@"touchOpacity"] isKindOfClass:NSNumber.class])
         s.touchOpacity = std::clamp<NSInteger>(lround([d[@"touchOpacity"] doubleValue] / 5) * 5, 10, 100);
       if ([d[@"touchScale"] isKindOfClass:NSNumber.class])
-        s.touchScale = std::clamp<NSInteger>([d[@"touchScale"] integerValue], 10, 200);
+        s.touchScale = std::clamp<NSInteger>(lround([d[@"touchScale"] doubleValue] / touch::kStepPercent) * touch::kStepPercent,
+                                             touch::kLeastPercent, touch::kMostPercent);  // (0.1.6: 10..200 by 1)
+      if ([d[@"touchScales"] isKindOfClass:NSDictionary.class]) s.touchScales = TouchScales(d[@"touchScales"]);
       if ([d[@"touchLayouts"] isKindOfClass:NSDictionary.class]) s.touchLayouts = TouchLayouts(d[@"touchLayouts"]);
       if ([d[@"driveBinds"] isKindOfClass:NSDictionary.class]) {
         NSMutableDictionary* binds = [PSSettings.defaultDriveBinds mutableCopy];
@@ -440,6 +448,7 @@ static NSDictionary* TouchLayouts(NSDictionary* saved) {
   self.touchOpacity = 75;
   self.touchLayouts = @{};
   self.touchScale = 100;
+  self.touchScales = @{};
   self.driveBinds = PSSettings.defaultDriveBinds;
 }
 
@@ -507,6 +516,7 @@ static NSDictionary* TouchLayouts(NSDictionary* saved) {
     @"touchOpacity" : @(self.touchOpacity),
     @"touchLayouts" : self.touchLayouts,
     @"touchScale" : @(self.touchScale),
+    @"touchScales" : self.touchScales,
     @"driveBinds" : self.driveBinds,
   } mutableCopy];
   if (self.overlayMoved)

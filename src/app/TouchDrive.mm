@@ -232,7 +232,7 @@ constexpr CFTimeInterval kNitrousPress = 0.15;
   CALayer* _steering;  // all of the steering: faded as one
   CAShapeLayer* _gear;                          // only in "Edit Positions": over the game it is the in-game menu's own
   CGFloat _k;       // points to a design pixel
-  double _scale;    // 1: the design's sizes
+  double _scales[touch::kItems];  // 1: the design's size
   touch::Screen _screen;
   touch::Point _saved[2][touch::kItems];  // as moved in "Edit Positions": in a race, in a drag race
   bool _moved[2][touch::kItems];
@@ -299,7 +299,10 @@ static CAShapeLayer* Lines(CALayer* in, UIColor* color) {
 
 - (void)readLayout {
   PSSettings* st = PSSettings.shared;
-  _scale = double(st.touchScale) / 100;
+  for (int i = 0; i < touch::kItems; i++) {
+    NSNumber* own = st.touchScales[@(touch::kItemIds[i])];
+    _scales[i] = touch::Scale(double(st.touchScale) / 100, own ? own.doubleValue : 1);
+  }
   for (int drag = 0; drag < 2; drag++) {
     NSDictionary<NSString*, NSArray<NSNumber*>*>* saved = st.touchLayouts[drag ? @"drag" : @"normal"];
     for (int i = 0; i < touch::kItems; i++) {
@@ -352,13 +355,13 @@ static CAShapeLayer* Lines(CALayer* in, UIColor* color) {
 // What an item covers, in design pixels.
 - (touch::Box)box:(Item)i {
   const touch::Point half = touch::Half(i, _analogue);
-  return touch::Around(_centers[i], {half.x * _scale, half.y * _scale});
+  return touch::Around(_centers[i], {half.x * _scales[i], half.y * _scales[i]});
 }
 - (CGPoint)gearCenter {
   return [self middle:touch::kMenu];
 }
 - (CGFloat)gearSize {
-  return 60 * _k * _scale;
+  return 60 * _k * _scales[touch::kMenu];
 }
 // The top of what is in the lower middle of the screen, where the gyro's roll line goes: its bottom if nothing is.
 - (CGFloat)lookBackTop {
@@ -405,7 +408,8 @@ static CAShapeLayer* Lines(CALayer* in, UIColor* color) {
   _screen.safeRight = safe.right * _screen.px;
   // The camera cut-out is in the middle of one of the short sides.
   _screen.camera = o == UIInterfaceOrientationLandscapeLeft ? 1 : o == UIInterfaceOrientationLandscapeRight ? -1 : 0;
-  const CGFloat k = _k * _scale;
+  CGFloat k = _k;  // points to a design pixel of the control being drawn
+  auto of = [&](Item i) { k = self->_k * self->_scales[i]; };
 
   auto round = [&](CAShapeLayer* l, CGFloat r, UIImage* icon, UIColor* color) {
     l.sublayers = nil;
@@ -413,11 +417,17 @@ static CAShapeLayer* Lines(CALayer* in, UIColor* color) {
     l.path = [UIBezierPath bezierPathWithArcCenter:CGPointZero radius:r * k startAngle:0 endAngle:2 * M_PI clockwise:YES].CGPath;
     [self icon:icon in:l at:CGPointZero color:color];
   };
+  of(touch::kMenu);
   if (_gear) round(_gear, 30, PSSymbol(@"gearshape.fill", 27 * k, UIImageSymbolWeightRegular), UIColor.whiteColor);
+  of(touch::kPause);
   round(_pause, 30, PSSymbol(@"pause.fill", 24 * k, UIImageSymbolWeightBold), UIColor.whiteColor);
+  of(touch::kView);
   round(_view, 30, PSSymbol(@"camera.fill", 21 * k, UIImageSymbolWeightRegular), UIColor.whiteColor);
+  of(touch::kReset);
   round(_reset, 30, PSSymbol(@"arrow.clockwise", 25 * k, UIImageSymbolWeightSemibold), UIColor.whiteColor);
+  of(touch::kLookBack);
   round(_lookBack, 34, PSSvgImage(@"rear-view", 48 * k), PS_ACCENT);
+  of(touch::kHandbrake);
   round(_handbrake, 34, PSSvgImage(@"handbrake", 48 * k), PS_ACCENT);
 
   auto plate = [&](CAShapeLayer* l, CGFloat width, CGFloat height, CGFloat radius) {
@@ -435,8 +445,10 @@ static CAShapeLayer* Lines(CALayer* in, UIColor* color) {
     l.lineWidth = 3 * k;
     l.path = p.CGPath;
   };
+  of(touch::kBrake);
   plate(_brake, 147, 123, 30);
   rows(Lines(_brake, PS_ACCENT), 58, -36, 5);
+  of(touch::kGas);
   plate(_gas, 89, 175, 30);
   rows(Lines(_gas, PS_ACCENT), 29, -8.5, 5);
   rows(_gasTop, 29, -44.5, 2);
@@ -444,6 +456,7 @@ static CAShapeLayer* Lines(CALayer* in, UIColor* color) {
   [self drawNitrous];
   [_gas addSublayer:_nitrousIcon];
 
+  of(touch::kShift);
   plate(_shift, 91, 176, 26);
   {
     CAShapeLayer* marks = Lines(_shift, PS_ACCENT);
@@ -468,6 +481,7 @@ static CAShapeLayer* Lines(CALayer* in, UIColor* color) {
     gate.path = p.CGPath;
   }
 
+  of(touch::kSteering);
   round(_pad, 62, nil, nil);
   _pad.lineWidth = 5 * k;
   _knob.path = [UIBezierPath bezierPathWithArcCenter:CGPointZero radius:26 * k startAngle:0 endAngle:2 * M_PI clockwise:YES].CGPath;
@@ -495,7 +509,7 @@ static CAShapeLayer* Lines(CALayer* in, UIColor* color) {
 // Everything to its place, for the race it is and the steering in use.
 - (void)place {
   for (int i = 0; i < touch::kItems; i++)
-    _centers[i] = touch::Place(Item(i), _moved[_dragRace][i] ? &_saved[_dragRace][i] : nullptr, _scale, _analogue, _screen, !_editing);
+    _centers[i] = touch::Place(Item(i), _moved[_dragRace][i] ? &_saved[_dragRace][i] : nullptr, _scales[i], _analogue, _screen, !_editing);
   const struct {
     Item item;
     CALayer* layer;
@@ -503,12 +517,12 @@ static CAShapeLayer* Lines(CALayer* in, UIColor* color) {
              {touch::kHandbrake, _handbrake}, {touch::kBrake, _brake}, {touch::kGas, _gas},   {touch::kShift, _shift}};
   for (const auto& a : all) a.layer.position = [self middle:a.item];
   const CGPoint m = [self middle:touch::kSteering];
-  const CGFloat out = (kPlateW + kPlateGap) / 2 * _k * _scale;
+  const CGFloat out = (kPlateW + kPlateGap) / 2 * _k * _scales[touch::kSteering];
   _left.position = CGPointMake(m.x - out, m.y);
   _right.position = CGPointMake(m.x + out, m.y);
   _plateMarks.position = _padMarks.position = m;
   [self placePad];
-  const CGFloat k = _k * _scale;
+  const CGFloat k = _k * _scales[touch::kSpeedo];
   const CGRect speedo = CGRectMake(0, 0, 317 * k, 87 * k);
   if (!CGSizeEqualToSize(_speedo.bounds.size, speedo.size)) _speedo.bounds = speedo;
   _speedo.center = [self middle:touch::kSpeedo];
@@ -516,11 +530,12 @@ static CAShapeLayer* Lines(CALayer* in, UIColor* color) {
 
 - (void)placePad {  // the analogue pad, where it is steered to: sideways only
   const CGPoint m = [self middle:touch::kSteering];
-  _pad.position = _knob.position = CGPointMake(m.x + (_analogue ? _steer : 0) * kPadTravel * _k * _scale, m.y);
+  _pad.position = _knob.position = CGPointMake(m.x + (_analogue ? _steer : 0) * kPadTravel * _k * _scales[touch::kSteering], m.y);
 }
 
 - (void)drawNitrous {  // the bottle: grey while there is no shot to use
-  [self put:PSSvgImage(@"nitrous", 54 * _k * _scale) on:_nitrousIcon at:CGPointMake(0, -47 * _k * _scale) color:_noShot ? TD_BORDER : PS_ACCENT];
+  const CGFloat k = _k * _scales[touch::kGas];
+  [self put:PSSvgImage(@"nitrous", 54 * k) on:_nitrousIcon at:CGPointMake(0, -47 * k) color:_noShot ? TD_BORDER : PS_ACCENT];
 }
 
 - (void)arrange {  // what depends on the race and the settings
@@ -632,16 +647,16 @@ static CAShapeLayer* Lines(CALayer* in, UIColor* color) {
       held |= rt::kTouchGas;
       // Coming onto the icon is one press of nitrous, so staying there uses no more shots. Leaving it takes a bit more
       // than coming onto it, so a thumb at its edge doesn't press twice.
-      const double middle = _centers[touch::kGas].y;
-      const bool on = _nitrous && (f.onNitrous ? at.y < middle - 11.5 * _scale && at.x > gas.left - 30
-                                               : at.y < middle - 28.5 * _scale && at.x > gas.left - 14);
+      const double middle = _centers[touch::kGas].y, size = _scales[touch::kGas];
+      const bool on = _nitrous && (f.onNitrous ? at.y < middle - 11.5 * size && at.x > gas.left - 30
+                                               : at.y < middle - 28.5 * size && at.x > gas.left - 14);
       if (on && !f.onNitrous) _nitrousUntil = now + kNitrousPress;
       f.onNitrous = on;
     }
     if (f.hold == Hold::Steer) {
       const double x = at.x - _centers[touch::kSteering].x;
       if (_analogue)
-        want = float(std::clamp(x / (kPadTravel * _scale), -1.0, 1.0));  // (the pad stays under the finger)
+        want = float(std::clamp(x / (kPadTravel * _scales[touch::kSteering]), -1.0, 1.0));  // (the pad stays under the finger)
       else
         want = x < 0 ? -1 : 1;
     }
@@ -770,8 +785,12 @@ static CAShapeLayer* Lines(CALayer* in, UIColor* color) {
   return CGRectMake(b.left * _k, b.top * _k, (b.right - b.left) * _k, (b.bottom - b.top) * _k);
 }
 
+- (double)scaleOf:(NSInteger)item {
+  return _scales[item];
+}
+
 - (CGFloat)cornerOf:(NSInteger)item {
-  const CGFloat k = _k * _scale;
+  const CGFloat k = _k * _scales[item];
   switch (item) {
     case touch::kBrake:
     case touch::kGas:
@@ -796,7 +815,7 @@ static CAShapeLayer* Lines(CALayer* in, UIColor* color) {
 
 - (void)move:(NSInteger)item to:(CGPoint)p {
   touch::Point half = touch::Half(Item(item), _analogue);
-  half.x *= _scale, half.y *= _scale;
+  half.x *= _scales[item], half.y *= _scales[item];
   touch::Point c = touch::Inside({p.x / _k, p.y / _k}, half, touch::SafeArea(_screen));
   if (item == touch::kSteering && _analogue) c.x -= touch::kPadFromPlates.x, c.y -= touch::kPadFromPlates.y;
   c.x -= _screen.w / 2;

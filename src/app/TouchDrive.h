@@ -20,11 +20,12 @@
 // tell the game nothing. `screen` and `safe` are the whole screen's; an item is a touch::Item (touch_layout.h).
 - (instancetype)initForScreen:(CGSize)screen safeArea:(UIEdgeInsets)safe;
 - (void)setDragRace:(BOOL)dragRace;  // the drag race's layout, else the other races'
-- (void)edited;                      // the settings' layout or scale changed
+- (void)edited;                      // the settings' layout or scales changed
 @property(nonatomic, readonly) CGRect safeArea;  // where the controls can be
 - (NSInteger)itemAt:(CGPoint)p;      // NSNotFound: none
 - (CGRect)frameOf:(NSInteger)item;
 - (CGFloat)cornerOf:(NSInteger)item;
+- (double)scaleOf:(NSInteger)item;   // 1: its size at first
 - (void)move:(NSInteger)item to:(CGPoint)center;  // as far as the safe area lets it
 - (void)keepMoves;                   // to the settings
 @end

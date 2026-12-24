@@ -180,9 +180,11 @@ typedef struct {
 @property(nonatomic) NSInteger touchOpacity;  // 10..100 in steps of 5: the controls (the speedometer: its background)
 // "Edit Positions" (src/app/TouchEdit.h): where the controls were moved to, "normal" and "drag" races apart, each
 // a control's id (touch_layout.h) to its middle, x from the middle of the screen and y from its top, in design
-// pixels. What isn't in it is where it is by default. touchScale: the size of them all, 10..200%.
+// pixels. What isn't in it is where it is by default. touchScale: the size of them all, 50..200% in steps of 5;
+// touchScales: a control's own size on top of that (its id to a factor), what isn't in it is 1. For both kinds of race.
 @property(nonatomic, copy) NSDictionary<NSString*, NSDictionary<NSString*, NSArray<NSNumber*>*>*>* touchLayouts;
 @property(nonatomic) NSInteger touchScale;
+@property(nonatomic, copy) NSDictionary<NSString*, NSNumber*>* touchScales;
 + (NSArray<NSString*>*)touchSteerings;
 + (NSString*)touchSteeringName:(NSString*)mode;
 // Remapped driving controls (Controls tab, "Remap Controls"; src/runtime/remap.h): each driving

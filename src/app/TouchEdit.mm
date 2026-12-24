@@ -8,6 +8,7 @@
 #import "Shared.h"
 #import "Sheet.h"
 #import "TouchDrive.h"
+#include "touch_layout.h"
 
 // What the bars over and under the picture of the screen take.
 static const CGFloat kTop = 50, kBottom = 52;
@@ -18,12 +19,14 @@ static const CGFloat kTop = 50, kBottom = 52;
   PSTouchDrive* _controls;
   CAShapeLayer* _area;    // where the controls can be
   CAShapeLayer* _held;    // around the one that is dragged
+  CAShapeLayer* _chosen;  // around the one the scale is for
   NSArray<UIButton*>* _tabs;
   UISlider* _slider;
-  UILabel* _percent;
-  UIButton* _scaleReset;  // back to 100%
+  UILabel* _size;
+  UIButton* _scaleReset;  // back to 1.00
   BOOL _drag;             // the tab shown
   NSInteger _item;        // dragged now, or NSNotFound
+  NSInteger _selected;    // the scale is for this one, or NSNotFound: for all
   CGPoint _grab;          // the finger from its middle
   CGSize _laidOut;
 }
@@ -33,7 +36,7 @@ static const CGFloat kTop = 50, kBottom = 52;
     self.title = @"Edit Positions";
     self.modalPresentationStyle = UIModalPresentationFullScreen;
     self.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
-    _item = NSNotFound;
+    _item = _selected = NSNotFound;
   }
   return self;
 }
@@ -58,29 +61,31 @@ static const CGFloat kTop = 50, kBottom = 52;
   _stage.layer.cornerRadius = 14;
   _stage.layer.cornerCurve = kCACornerCurveContinuous;
   _stage.clipsToBounds = YES;
-  _stage.accessibilityLabel = @"Touch controls. Hold one and drag it to move it";
+  _stage.accessibilityLabel = @"Touch controls. Tap one to change its size, hold one and drag it to move it";
   _picture = [UIImageView new];
   _picture.contentMode = UIViewContentModeScaleAspectFit;
   [_stage addSubview:_picture];
   [self.view addSubview:_stage];
-  auto outline = [&](CGFloat width) {
+  auto outline = [&](CGFloat width, UIColor* color) {
     CAShapeLayer* l = [CAShapeLayer layer];
     l.fillColor = nil;
-    l.strokeColor = PS_ACCENT.CGColor;
+    l.strokeColor = color.CGColor;
     l.lineWidth = width;
     [self->_stage.layer addSublayer:l];
     return l;
   };
-  _area = outline(1.5);
+  _area = outline(1.5, PS_ACCENT);
   _area.lineDashPattern = @[ @7, @5 ];
-  _held = outline(2);
-  _held.hidden = YES;
+  _held = outline(2, PS_ACCENT);
+  _chosen = outline(1, UIColor.whiteColor);
+  _held.hidden = _chosen.hidden = YES;
   // (they stay over the controls, which come once the screen's size is known)
-  _area.zPosition = 1, _held.zPosition = 2;
+  _area.zPosition = 1, _chosen.zPosition = 2, _held.zPosition = 3;
 
   UILongPressGestureRecognizer* hold = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(dragged:)];
   hold.minimumPressDuration = 0.2;
   [_stage addGestureRecognizer:hold];
+  [_stage addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tapped:)]];
 
   // The bars: glass, with what is on them beside it (what is in glass gets its colours changed).
   UIView* close = PSSheetHeaderButton(PSSheetSymbol(@"xmark"), nil, PSPadB, @"Back",
@@ -103,16 +108,15 @@ static const CGFloat kTop = 50, kBottom = 52;
 
   UILabel* scale = PSBody(@"Scale");
   scale.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
-  _percent = PSBody(@"");
-  _percent.font = [UIFont monospacedDigitSystemFontOfSize:15 weight:UIFontWeightSemibold];
-  _percent.textAlignment = NSTextAlignmentRight;
-  [_percent.widthAnchor constraintEqualToConstant:48].active = YES;
+  _size = PSBody(@"");
+  _size.font = [UIFont monospacedDigitSystemFontOfSize:15 weight:UIFontWeightSemibold];
+  _size.textAlignment = NSTextAlignmentRight;
+  [_size.widthAnchor constraintEqualToConstant:48].active = YES;
   _slider = [UISlider new];
   _slider.accessibilityLabel = @"Scale";
-  _slider.minimumValue = 10;
-  _slider.maximumValue = 200;
-  _slider.value = float(PSSettings.shared.touchScale);
-  _slider.padStep = 1;
+  _slider.minimumValue = touch::kLeastPercent;
+  _slider.maximumValue = touch::kMostPercent;
+  _slider.padStep = touch::kStepPercent;
   _slider.padFirst = YES;
   _slider.minimumTrackTintColor = PS_ACCENT;
   _slider.thumbTintColor = UIColor.whiteColor;
@@ -123,14 +127,14 @@ static const CGFloat kTop = 50, kBottom = 52;
   _scaleReset = [UIButton buttonWithType:UIButtonTypeSystem];
   [_scaleReset setImage:PSSymbol(@"arrow.counterclockwise", 15, UIImageSymbolWeightSemibold) forState:UIControlStateNormal];
   _scaleReset.tintColor = UIColor.whiteColor;
-  _scaleReset.accessibilityLabel = @"Reset scale to 100%";
+  _scaleReset.accessibilityLabel = @"Reset scale to 1.00";
   [_scaleReset addAction:[UIAction actionWithHandler:^(UIAction*) { [weakSelf resetScale]; }] forControlEvents:UIControlEventTouchUpInside];
   [_scaleReset.widthAnchor constraintEqualToConstant:40].active = YES;
   [_scaleReset.heightAnchor constraintEqualToConstant:40].active = YES;
-  UIStackView* scaleRow = [[UIStackView alloc] initWithArrangedSubviews:@[ scale, _slider, _percent, _scaleReset ]];
+  UIStackView* scaleRow = [[UIStackView alloc] initWithArrangedSubviews:@[ scale, _slider, _size, _scaleReset ]];
   scaleRow.spacing = 12;
   scaleRow.alignment = UIStackViewAlignmentCenter;
-  [scaleRow setCustomSpacing:4 afterView:_percent];
+  [scaleRow setCustomSpacing:4 afterView:_size];
 
   UIVisualEffectView *tabGlass = PSGlassBox(19), *scaleGlass = PSGlassBox(20);
   for (UIView* v in @[ tabGlass, scaleGlass, tabRow, scaleRow, close, reset ]) {
@@ -162,7 +166,6 @@ static const CGFloat kTop = 50, kBottom = 52;
     [reset.topAnchor constraintEqualToAnchor:g.topAnchor constant:4],
   ]];
   [self showDrag:NO];
-  [self showPercent];
 }
 
 - (void)viewDidAppear:(BOOL)animated {
@@ -206,8 +209,9 @@ static const CGFloat kTop = 50, kBottom = 52;
   }
   _controls.frame = _stage.bounds;
   [_controls layoutIfNeeded];
-  _area.frame = _held.frame = _stage.bounds;
+  _area.frame = _held.frame = _chosen.frame = _stage.bounds;
   _area.path = [UIBezierPath bezierPathWithRoundedRect:_controls.safeArea cornerRadius:10].CGPath;
+  [self showScale];
 }
 
 - (void)showDrag:(BOOL)drag {
@@ -219,29 +223,65 @@ static const CGFloat kTop = 50, kBottom = 52;
     _tabs[i].accessibilityTraits = traits;
   }
   [self letGo];
+  _selected = NSNotFound;
   NSString* path = [NSBundle.mainBundle pathForResource:drag ? @"touch-drag" : @"touch-normal" ofType:@"jpg"];
   _picture.image = path ? [UIImage imageWithContentsOfFile:path] : nil;
   [_controls setDragRace:drag];
   [_controls layoutIfNeeded];
+  [self showScale];
 }
 
-- (void)showPercent {
-  _percent.text = [NSString stringWithFormat:@"%ld%%", (long)PSSettings.shared.touchScale];
-  _scaleReset.enabled = PSSettings.shared.touchScale != 100;
+// What the slider is for: the selected control's size, or that of all of them.
+- (NSInteger)percent {
+  return _selected == NSNotFound ? PSSettings.shared.touchScale : lround([_controls scaleOf:_selected] * 100);
+}
+
+- (void)showScale {
+  const NSInteger percent = [self percent];
+  if (!_slider.tracking) _slider.value = float(percent);
+  _size.text = _slider.accessibilityValue = [NSString stringWithFormat:@"%.2f", double(percent) / 100];
+  _scaleReset.enabled = percent != 100 || (_selected == NSNotFound && PSSettings.shared.touchScales.count);
+  [self showOutline:_chosen of:_selected];
+}
+
+- (void)showOutline:(CAShapeLayer*)outline of:(NSInteger)item {
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  outline.hidden = item == NSNotFound || !_controls;
+  if (!outline.hidden)
+    outline.path = [UIBezierPath bezierPathWithRoundedRect:CGRectInset([_controls frameOf:item], -3, -3)
+                                              cornerRadius:[_controls cornerOf:item] + 3].CGPath;
+  [CATransaction commit];
 }
 
 - (void)scaled {
-  const NSInteger to = std::clamp<NSInteger>(lround(_slider.value), 10, 200);
+  const NSInteger step = touch::kStepPercent;
+  const NSInteger to = std::clamp<NSInteger>(lround(_slider.value / step) * step, touch::kLeastPercent, touch::kMostPercent);
   _slider.value = float(to);
-  [self scaleTo:to];
+  if (to != [self percent]) [self scaleTo:to];
 }
 
+// All of them together keep how large they are to each other. One alone is as large as the slider says, whatever
+// the scale of all is.
 - (void)scaleTo:(NSInteger)to {
-  if (to == PSSettings.shared.touchScale) return;
-  PSSettings.shared.touchScale = to;
-  [self showPercent];
+  PSSettings* st = PSSettings.shared;
+  if (_selected == NSNotFound) {
+    st.touchScale = to;
+  } else {
+    NSMutableDictionary* own = [st.touchScales mutableCopy];
+    own[@(touch::kItemIds[_selected])] = to == st.touchScale ? nil : @(double(to) / double(st.touchScale));
+    st.touchScales = own;
+  }
   [self letGo];
   [_controls edited];
+  [self showScale];
+}
+
+// A tap on a control selects it, another one lets it go again (as one beside them all does).
+- (void)tapped:(UITapGestureRecognizer*)tap {
+  const NSInteger item = [_controls itemAt:[tap locationInView:_controls]];
+  _selected = item == _selected ? NSNotFound : item;
+  [self showScale];
 }
 
 - (void)askReset {
@@ -267,10 +307,12 @@ static const CGFloat kTop = 50, kBottom = 52;
   [st save];
   [self letGo];
   [_controls edited];
+  [self showScale];
 }
 
+// The selected control's size, or every one's.
 - (void)resetScale {
-  [_slider setValue:100 animated:YES];
+  if (_selected == NSNotFound) PSSettings.shared.touchScales = @{};
   [self scaleTo:100];
   [PSSettings.shared save];
 }
@@ -287,7 +329,6 @@ static const CGFloat kTop = 50, kBottom = 52;
     if (_item == NSNotFound) return;
     const CGRect f = [_controls frameOf:_item];
     _grab = CGPointMake(p.x - CGRectGetMidX(f), p.y - CGRectGetMidY(f));
-    _held.hidden = NO;
     [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
   } else if (_item == NSNotFound) {
     return;
@@ -297,11 +338,8 @@ static const CGFloat kTop = 50, kBottom = 52;
     [_controls keepMoves];
     return [self letGo];
   }
-  [CATransaction begin];
-  [CATransaction setDisableActions:YES];
-  _held.path = [UIBezierPath bezierPathWithRoundedRect:CGRectInset([_controls frameOf:_item], -3, -3)
-                                          cornerRadius:[_controls cornerOf:_item] + 3].CGPath;
-  [CATransaction commit];
+  [self showOutline:_held of:_item];
+  if (_item == _selected) [self showOutline:_chosen of:_item];
 }
 
 @end

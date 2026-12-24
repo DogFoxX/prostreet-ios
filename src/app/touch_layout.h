@@ -29,6 +29,10 @@ struct Screen {
   int camera = 0;                        // the side with the camera cut-out: -1 left, 1 right, 0 neither
 };
 
+// How large one is drawn: the scale of all of them times its own, within what "Edit Positions" lets it be.
+constexpr int kLeastPercent = 50, kMostPercent = 200, kStepPercent = 5;
+inline double Scale(double all, double own) { return std::clamp(all * own, kLeastPercent / 100.0, kMostPercent / 100.0); }
+
 // Half its size with its border, at 100%.
 inline Point Half(Item i, bool analogue) {
   switch (i) {
