@@ -2067,6 +2067,9 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   _metal.backgroundColor = UIColor.blackColor;
   // Touch on the game's own screens (a tap counts when the finger lifts; what is over the game has its own).
   [_metal addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(gameTapped:)]];
+  UIPanGestureRecognizer* drag = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(gameDragged:)];
+  drag.maximumNumberOfTouches = 2;
+  [_metal addGestureRecognizer:drag];
   [self.view addSubview:_metal];
   _touch = [[PSTouchDrive alloc] initWithFrame:self.view.bounds];  // (under everything else over the game)
   _touch.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -2099,6 +2102,20 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   }
   const CGPoint p = [tap locationInView:_metal];
   rt::TouchTap(p.x, p.y, _metal.bounds.size.width, _metal.bounds.size.height);
+}
+
+// Fingers that move: along the colours or the hue bar of the paint screens; a vinyl or decal, or with two the camera
+// around the car.
+- (void)gameDragged:(UIPanGestureRecognizer*)drag {
+  const BOOL on = drag.state == UIGestureRecognizerStateBegan || drag.state == UIGestureRecognizerStateChanged;
+  const NSUInteger fingers = on && _running && !_quitting && !rt::Driving() ? drag.numberOfTouches : 0;
+  CGPoint at = CGPointZero;  // (their middle)
+  for (NSUInteger i = 0; i < fingers; i++) {
+    const CGPoint p = [drag locationOfTouch:i inView:_metal];
+    at.x += p.x / fingers, at.y += p.y / fingers;
+  }
+  const CGPoint moved = [drag translationInView:_metal];
+  rt::TouchFingers(int(fingers), at.x, at.y, moved.x, moved.y, _metal.bounds.size.width, _metal.bounds.size.height);
 }
 
 // Load screen (DESIGN.md): the hold-to-quit notice's text and progress bar,

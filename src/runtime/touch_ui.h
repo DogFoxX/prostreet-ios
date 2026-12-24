@@ -17,6 +17,15 @@ namespace rt {
 // game's picture centred in it as large as fits. Any thread; what it does
 // happens on the game's thread at its next frame.
 void TouchTap(double x, double y, double w, double h);
+// A finger that moves: where it came down, then where it is, until it is lifted. For the colours and the hue bar of
+// the paint screens, and the vinyl or decal of Transform Vinyl and Transform Decal.
+enum class DragStep { Begin, Move, End };
+void TouchDrag(DragStep step, double x, double y, double w, double h);
+// Two fingers moved together by dx, dy: turns the camera around the car on those two screens.
+void TouchTurn(double dx, double dy, double w, double h);
+// Both of these, from the fingers on the screen: how many (0: all lifted) and their middle. One drags, two turn, and
+// each goes over to the other as a finger comes or goes. `moved`: how far they had moved before the first call.
+void TouchFingers(int fingers, double x, double y, double movedX, double movedY, double w, double h);
 
 // What the game reads from controller `user`: `pad` with the button a tap
 // presses. Without any controller connected, the first tap connects one of its

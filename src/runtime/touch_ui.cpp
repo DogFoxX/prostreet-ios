@@ -106,6 +106,11 @@ struct Tap {
   Clock::time_point when;
 };
 std::deque<Tap> g_taps;
+struct Drag {
+  bool began = false, down = false, moved = false;  // (began: not looked at yet)
+  Point start, at;
+};
+Drag g_drag;
 constexpr auto kTapLasts = std::chrono::milliseconds(700);  // (not done later, e.g. after a load)
 std::atomic<uint32_t> g_buttons{0};         // pressed for a prompt
 std::atomic<int64_t> g_pressedAt{0};
@@ -220,6 +225,12 @@ struct Shown {
   std::vector<Prompt> prompts;
   std::vector<Text> texts;
   std::vector<uint32_t> objects;  // all that isn't hidden
+  std::vector<std::pair<uint32_t, Rect>> boxes;  // where they are (not the groups)
+  const Rect* BoxOf(uint32_t obj) const {
+    for (const auto& b : boxes)
+      if (b.first == obj) return &b.second;
+    return nullptr;
+  }
 };
 
 // What is shown of `obj` and the objects after it. A button prompt is an icon with
@@ -238,6 +249,7 @@ void FindShown(uint32_t obj, Point origin, int depth, Shown* out) {
     if (type != kGroup) {
       const Rect e = Extents(obj);
       here.push_back({obj, {origin.x + e.x0, origin.y + e.y0, origin.x + e.x1, origin.y + e.y1}});
+      out->boxes.push_back({obj, here.back().rect});
       if (const uint32_t t = type == kString ? Ld32(obj + 0x64) : 0; IsPointer(t & ~3u)) {
         std::string text;
         for (int k = 0; k < 60; k++) {
@@ -439,6 +451,46 @@ bool TapReward(const Target& on) {
   return true;
 }
 
+// ---- the cars to repair ----
+
+// The list of damaged cars when leaving a race day (FEHubForcedCarRepair.fng), which has nothing for the mouse. Its
+// object: +0x20 how many cars, +0x90 the highlighted one, from 1.
+constexpr uint32_t kRepair = 0x82C32B7C;
+constexpr uint32_t kShowRepair = 0x8243BED8;  // (screen): highlights that one, with its prices
+
+// A tap on a car highlights it, and no more: there are two ways to repair it (A a marker, Y cash), the game doesn't ask
+// again, and the first car is highlighted from the start. The prompts do it.
+bool TapRepair(const Front& front, Point at) {
+  const uint32_t screen = Ld32(kRepair);
+  if (!screen || front.pkgs.size() != 1 || PackageName(front.pkgs[0]) != "FEHubForcedCarRepair.fng") return false;
+  Rect rows[6];
+  bool there[6] = {};
+  for (const auto& b : front.boxes)
+    for (const char* name : {"CAR_DATA_", "UNDER_HIGHLIGHT_", "DAMAGE_HEADER_"}) {
+      const uint32_t row = Numbered(Ld32(b.first + 0x10), name);
+      if (!row || row > std::min(Ld32(screen + 0x20), 5u)) continue;
+      Rect& r = rows[row];
+      const Rect& o = b.second;
+      r = there[row] ? Rect{std::min(r.x0, o.x0), std::min(r.y0, o.y0), std::max(r.x1, o.x1), std::max(r.y1, o.y1)} : o;
+      there[row] = true;
+    }
+  uint32_t row = 0;
+  for (uint32_t i = 1; i <= 5; i++) {
+    if (!there[i]) continue;
+    if (Logging()) PS_LOG("touch", "  car %u: %.0f, %.0f to %.0f, %.0f", i, rows[i].x0, rows[i].y0, rows[i].x1, rows[i].y1);
+    if (rows[i].Distance(at) <= kReach && (!row || rows[i].Distance(at) < rows[row].Distance(at))) row = i;
+  }
+  if (!row) return false;
+  const uint32_t now = Ld32(screen + 0x90);
+  PS_LOG("touch", "tap at %.0f, %.0f: car %u to repair%s", at.x, at.y, row, row == now ? ", highlighted already" : "");
+  if (row == now) return true;
+  St32(screen + 0x90, row);
+  Guest call;
+  call(kShowRepair, {screen});
+  call(kPlaySound, {Ld32(kSound), row > now ? 5u : 6u});
+  return true;
+}
+
 // The two reward cars (FE_SelectRewardCar.fng), which the mouse can't be on: their boxes, and the
 // screen's object: +0x20 the highlighted one.
 constexpr uint32_t kRewardCar = 0x82C32B78;
@@ -463,6 +515,323 @@ bool TapRewardCar(const Front& front, Point at) {
   }
   PS_LOG("touch", "tap at %.0f, %.0f: beside the reward cars", at.x, at.y);
   return true;
+}
+
+// ---- the paint screens' colours ----
+
+// One class for all of them (body, wheels, vinyls): its object, +0 its functions (+0x28: the colour goes on
+// the car, +0x30: the rest that shows it), +0x14 its package, +0x20 the list of swatches (as the rewards', an item's
+// picture is +0x3C), +0xCC the outline of the chosen one, +0x2E0 the hue bar: +4 the bar, +8 its marker, +0x10 most,
+// +0x14 least, +0x18 value. +0x318: the stick is on the hue bar, not in the swatches.
+constexpr uint32_t kColours = 0x82C3372C;
+constexpr uint32_t kHueBar = 0x2E0;
+constexpr uint32_t kListPlace = 0x823F73F8;                   // (list): the place of the highlighted one
+constexpr uint32_t kHueMoved = 0x827B4328;                    // (bar): after its value changed: the marker, and the swatches' colours
+constexpr uint32_t kSetScript = 0x823F99F8;                   // (object, script, 1)
+constexpr uint32_t kScriptOn = 0x1CA7C0;  // (shown)
+
+enum class Colour { None, Hue, Swatch };
+struct Colours {
+  Colour on = Colour::None;  // what the finger came down on
+  float away = kReach;       // how far from it
+  uint32_t screen = 0;
+  Rect bar;
+  std::vector<Rect> swatches;
+};
+Colours g_colours;
+
+// What a finger at `at` is on, if a paint screen is in front.
+Colours ColoursAt(const Front& front, Point at) {
+  Colours c;
+  c.screen = Ld32(kColours);
+  if (!c.screen || std::find(front.pkgs.begin(), front.pkgs.end(), Ld32(c.screen + 0x14)) == front.pkgs.end()) return c;
+  float& nearest = c.away;
+  if (const Rect* bar = front.BoxOf(Ld32(c.screen + kHueBar + 4))) {
+    c.bar = *bar;
+    if (c.bar.Distance(at) < nearest) nearest = c.bar.Distance(at), c.on = Colour::Hue;
+  }
+  const uint32_t items = c.screen + 0x20 + 0x10;
+  for (uint32_t n = Ld32(items); n != items && IsPointer(n) && c.swatches.size() < 256; n = Ld32(n)) {
+    const Rect* r = front.BoxOf(Ld32(n - 4 + 0x3C));
+    c.swatches.push_back(r ? *r : Rect{1e6f, 1e6f, 1e6f, 1e6f});
+    if (r && r->Distance(at) < nearest) nearest = r->Distance(at), c.on = Colour::Swatch;
+  }
+  return c;
+}
+
+// The colour under the finger is chosen, as by the stick there.
+void SetColour(const Colours& c, Point at, bool began) {
+  const uint32_t list = c.screen + 0x20, bar = c.screen + kHueBar;
+  Guest call;
+  const uint32_t was = call(kListPlace, {list});
+  uint32_t place = was;
+  if (c.on == Colour::Hue) {
+    const float least = LdF(bar + 0x14), most = LdF(bar + 0x10);
+    const float part = std::clamp((at.x - c.bar.x0) / std::max(c.bar.x1 - c.bar.x0, 1.f), 0.f, 1.f);
+    const float to = std::round(least + part * (most - least));
+    if (!(most > least) || to == std::round(LdF(bar + 0x18))) return;
+    StF(bar + 0x18, to);
+    call(kHueMoved, {bar});
+  } else {
+    float nearest = 1e9f;
+    for (uint32_t i = 0; i < c.swatches.size(); i++)
+      if (const float d = c.swatches[i].Distance(at); d < nearest) nearest = d, place = i;
+  }
+  const bool onBar = Ld8(c.screen + 0x318);
+  if (onBar) {  // the stick was on the hue bar: back to the swatches, as with Down there
+    St8(c.screen + 0x318, 0);
+    call(kSetScript, {Ld32(c.screen + 0xCC), kScriptOn, 1});
+  }
+  if (c.on == Colour::Hue && began) call(kSetScript, {Ld32(bar + 8), kScriptOn, 1});  // (its marker: seen as well as the swatch's)
+  if (c.on == Colour::Swatch && place == was && !onBar) return;
+  call(kSetListItem, {list, place, uint64_t(-1)});
+  if (began || c.on == Colour::Swatch) call(kPlaySound, {Ld32(kSound), 7});
+  call(Ld32(Ld32(c.screen) + 0x28), {c.screen});
+  call(Ld32(Ld32(c.screen) + 0x30), {c.screen});
+  if (Logging()) PS_LOG("touch", "  colour: hue %.0f, swatch %u of %u", LdF(bar + 0x18), place, uint32_t(c.swatches.size()));
+}
+
+// ---- Transform Vinyl, Transform Decal ----
+
+// Its object: +0x14 its package, +0x24 the side of the car the camera is on (set by kSideOf; 0 left, 1 right, 3 and 4
+// behind and in front), +0x28 the tab (move, scale, rotate, skew), +0x34 the vinyl, +0x55 how many tabs (vinyls have 3: no
+// skew, and one size), +0x38 the garage's camera (+0x30 what
+// moves it: +0xB0 tilt, +0xB4 turn in degrees, +0xB8 distance, +0xBC roll, +0xC0 angle of view, +0xA0 is 0 while it goes
+// somewhere by itself). The vinyl: +0x24 s16 across the car from the middle of its roof (right positive), +0x26 s16 along
+// it (back positive), +0x28 u8 turn, +0x29 and +0x2A u8 sizes, +0x2B skew (7 bits, a full circle: edge-on at 32
+// and 96), +0xBC u8 Mirror On: a copy is on the car's other side.
+constexpr uint32_t kTransform = 0x82C33728;
+constexpr uint32_t kTransformInput = 0x82770478;  // (screen, message, object, pads, 0): a direction is one step that way
+constexpr uint32_t kShowTab = 0x82770988;         // (screen, tab)
+constexpr uint32_t kSideOf = 0x82770920;          // (screen): works out +0x24
+// Where things are from the point the camera turns around, fitted to 11 places of a decal on a 240SX, seen from
+// all sides (14 units off on average, a decal being 70 wide). The car stands a bit askew.
+constexpr float kStepMetres = 0.0108f, kAlong = -0.21f, kAside = 0.23f, kHalfRoof = 0.74f, kRoof = 0.48f, kAskew = -10.7f, kLens = 0.7f;
+constexpr uint32_t kTabParts[3][4] = {{0x700CCDB9, 0xC3EB496A, 0xE3F1D2B1, 0x874EF2BC},
+                                      {0x2A34D81B, 0xD76A21AC, 0x92911E13, 0x5974E8BE},
+                                      {0x6AEEBC0C, 0xDDE0661D, 0x936D3E04, 0x673C662F}};
+
+// What a step changes (sub_82777A50): 0 across, 1 along, 2 its turn (256 a circle, clockwise), 3 its skew (the side
+// that is up leans clockwise, 128 a circle), 5 and 6 its sizes.
+int g_what = -1, g_steps = 0;  // by a finger: the next step is this instead
+struct Turn { float dx = 0, dy = 0; } g_turn;  // two fingers, since the last frame (g_mu)
+
+struct Transform {
+  uint32_t screen = 0;
+  bool going = false;
+  bool copy = false;  // the finger is on the mirrored one: across, turn and skew are the other way round
+  Point last;
+  float x = 0, y = 0;        // what is left of the movement, less than a step
+  float wide = 1, tall = 1;  // which side of its middle the finger started on (1: right, above)
+  Point start, out;          // which way makes it larger (0: not known yet)
+};
+Transform g_transform;
+
+uint32_t TransformInFront(const Front& front) {
+  const uint32_t s = Ld32(kTransform);
+  return s && std::find(front.pkgs.begin(), front.pkgs.end(), Ld32(s + 0x14)) != front.pkgs.end() ? s : 0;
+}
+
+struct View { float turn = 0, tilt = 0, roll = 0, away = 4.65f, size = 1; };  // size: units on the screen for a metre at a metre
+uint32_t CameraOf(uint32_t screen) {
+  const uint32_t c = Ld32(screen + 0x38);
+  return c ? Ld32(c + 0x30) : 0;
+}
+View ViewOf(uint32_t screen) {
+  View v;
+  constexpr float kRad = 3.14159265f / 180;
+  if (const uint32_t c = CameraOf(screen)) {
+    v.tilt = (LdF(c + 0xB0) - 90) * kRad;
+    v.turn = (LdF(c + 0xB4) + kAskew) * kRad;
+    v.roll = LdF(c + 0xBC) * kRad;
+    v.away = LdF(c + 0xB8);
+    v.size = kLens * kWidth / 2 / std::tan(std::clamp(LdF(c + 0xC0), 10.f, 120.f) / 2 * kRad);
+  }
+  return v;
+}
+
+// Which way makes it larger: away from its middle. From close to that, the way the finger goes.
+float Outwards(float start, float middle, float now) {
+  const float d = std::fabs(start - middle) >= 24 ? start - middle : now - start;
+  return std::fabs(d) < 4 ? 0.f : std::copysign(1.f, d);
+}
+
+// About where the middle of the vinyl is on the screen. Good enough for what it is for: which way is outwards.
+Point MiddleOf(float x, float y, const View& v) {
+  const float across = x * kStepMetres, along = -y * kStepMetres + kAlong;
+  const float out = std::min(std::fabs(across), kHalfRoof), down = std::fabs(across) - out;
+  const float side = std::copysign(out + std::min(down, 0.25f), across) + kAside, up = kRoof - down * 0.95f;
+  const float s = std::sin(v.turn), c = std::cos(v.turn), ts = std::sin(v.tilt), tc = std::cos(v.tilt);
+  const float right = side * c - along * s;                 // (to the right on the screen)
+  const float near_ = -along * c - side * s;                // (towards the camera, level)
+  const float depth = std::max(v.away - near_ * tc - up * ts, 1.f);
+  const float sx = v.size * right / depth, sy = -v.size * (up * tc - near_ * ts) / depth;
+  return {sx * std::cos(v.roll) - sy * std::sin(v.roll), sy * std::cos(v.roll) + sx * std::sin(v.roll)};
+}
+
+Point MiddleOf(uint32_t vinyl, const View& v, bool copy) {
+  const float x = int16_t(Ld16(vinyl + 0x24));
+  return MiddleOf(copy ? -x : x, int16_t(Ld16(vinyl + 0x26)), v);
+}
+
+// With Mirror On: whether the copy is the one meant. From the car's side the one there, else the one closer to the finger.
+bool OnCopy(uint32_t vinyl, const View& v, Point at) {
+  if (!Ld8(vinyl + 0xBC)) return false;
+  const float x = int16_t(Ld16(vinyl + 0x24)), side = -std::sin(v.turn);  // (1: the car's right side is towards the camera)
+  if (std::fabs(side) > 0.6f && std::fabs(x) * kStepMetres > kHalfRoof) return x * side < 0;
+  const Point a = MiddleOf(vinyl, v, false), b = MiddleOf(vinyl, v, true);
+  return std::hypot(at.x - b.x, at.y - b.y) < std::hypot(at.x - a.x, at.y - a.y);
+}
+
+// Many steps in one go, as a step of the stick to the game: its sound and its quick preview are the same.
+void Change(uint32_t screen, int what, int steps) {
+  if (!steps) return;
+  g_what = what, g_steps = steps;
+  Guest call;
+  call(kTransformInput, {screen, kRight, 0, 0, 0});
+  g_what = -1;
+}
+
+int Whole(float& left) {
+  const int n = int(left);
+  left -= n;
+  return n;
+}
+
+void TransformTo(Transform& t, Point at) {
+  const uint32_t screen = t.screen, vinyl = Ld32(screen + 0x34), tab = Ld32(screen + 0x28);
+  const float dx = at.x - t.last.x, dy = at.y - t.last.y;
+  const Point from = std::exchange(t.last, at);
+  if (!vinyl) return;
+  const View view = ViewOf(screen);
+  const Point middle = MiddleOf(vinyl, view, t.copy);
+  const int way = t.copy ? -1 : 1;
+  const float step = std::max(view.size * kStepMetres / std::max(view.away - 0.8f, 1.f), 0.5f);  // (on the near side of the car)
+  int a = 0, b = 0;
+  if (tab == 0) {
+    // As many steps across and along the car as bring it there on the screen. Where those hardly show (into the
+    // picture), not without end. The hood and the rear slope towards the camera: seen as from a bit higher.
+    const float x = way * int16_t(Ld16(vinyl + 0x24)), y = int16_t(Ld16(vinyl + 0x26));
+    View v = view;
+    if (std::fabs(x) * kStepMetres < kHalfRoof) v.tilt += 0.25f;
+    const Point x0 = MiddleOf(x - 4, y, v), x1 = MiddleOf(x + 4, y, v), y0 = MiddleOf(x, y - 4, v), y1 = MiddleOf(x, y + 4, v);
+    const float xx = (x1.x - x0.x) / 8, xy = (x1.y - x0.y) / 8, yx = (y1.x - y0.x) / 8, yy = (y1.y - y0.y) / 8;
+    const float p = xx * xx + xy * xy + 0.2f, q = xx * yx + xy * yy, r = yx * yx + yy * yy + 0.2f, det = p * r - q * q;
+    const float u = xx * dx + xy * dy, w = yx * dx + yy * dy;
+    t.x += (r * u - q * w) / det, t.y += (p * w - q * u) / det;
+    Change(screen, 0, way * (a = Whole(t.x)));
+    Change(screen, 1, b = Whole(t.y));
+  } else if (tab == 1 && Ld8(screen + 0x55) < 4) {  // one size for both ways
+    if (!t.out.x && !t.out.y) {
+      Point o = {t.start.x - middle.x, t.start.y - middle.y};
+      if (std::hypot(o.x, o.y) < 24) o = {at.x - t.start.x, at.y - t.start.y};
+      if (const float d = std::hypot(o.x, o.y)) t.out = {o.x / d, o.y / d};
+    }
+    t.x += (dx * t.out.x + dy * t.out.y) / step;
+    Change(screen, 6, a = Whole(t.x));
+  } else if (tab == 1) {
+    if (!t.out.x) t.out.x = Outwards(t.start.x, middle.x, at.x);
+    if (!t.out.y) t.out.y = Outwards(t.start.y, middle.y, at.y);
+    t.x += dx * t.out.x / step, t.y += dy * t.out.y / step;
+    Guest call;
+    call(kSideOf, {screen});
+    const bool ends = Ld32(screen + 0x24) >= 3;  // (from behind or in front the two are the other way round)
+    Change(screen, ends ? 5 : 6, a = Whole(t.x));
+    Change(screen, ends ? 6 : 5, b = Whole(t.y));
+  } else if (tab == 2) {  // around its middle; close to that, sideways
+    const float ax = from.x - middle.x, ay = from.y - middle.y, bx = at.x - middle.x, by = at.y - middle.y;
+    if (std::min(std::hypot(ax, ay), std::hypot(bx, by)) > 40) t.x += std::atan2(ax * by - ay * bx, ax * bx + ay * by) * 128 / 3.14159265f;
+    else t.x += dx / 3;
+    Change(screen, 2, way * (a = Whole(t.x)));
+  } else {
+    // The side the finger is on goes with it, up and down or sideways. One of the vinyl's two directions leans then,
+    // the other stays: the skew leans the one that is up, for the other the vinyl is turned under it.
+    constexpr float kUnits = 4;
+    t.x += dx * t.tall / kUnits, t.y += dy * t.wide / kUnits;
+    a = Whole(t.x), b = Whole(t.y);
+    const float up = way * (Ld8(vinyl + 0x28) * 3.14159265f / 128 + (Ld8(vinyl + 0x2B) & 127) * 3.14159265f / 64) - view.turn;
+    const bool lying = std::fabs(std::cos(up)) < 0.7071f;
+    const int lean = lying ? b : a, other = lying ? a : b;
+    const uint8_t was = Ld8(vinyl + 0x2B);
+    Change(screen, 3, way * (lean - other));
+    if (lean == other || Ld8(vinyl + 0x2B) != was) Change(screen, 2, way * 2 * other);  // (some can't be skewed)
+  }
+  if (Logging() && (a || b))
+    PS_LOG("touch", "  vinyl%s: tab %u, %d, %d, middle at %.0f, %.0f: %08X %08X", t.copy ? " (copy)" : "", tab, a, b, middle.x, middle.y, Ld32(vinyl + 0x24), Ld32(vinyl + 0x28));
+}
+
+void TransformFrame(uint32_t engine, const Drag& d) {
+  Turn turn;
+  {
+    std::lock_guard<std::mutex> l(g_mu);
+    std::swap(turn, g_turn);
+  }
+  if (!Ld32(kTransform)) return void(g_transform = {});
+  if (d.began) {
+    g_transform = {};
+    g_transform.start = d.start;
+    if (const uint32_t s = TransformInFront(LookAtFront(engine))) {
+      g_transform.screen = s;
+      if (const uint32_t vinyl = Ld32(s + 0x34)) {
+        const View view = ViewOf(s);
+        g_transform.copy = OnCopy(vinyl, view, d.start);
+        const Point m = MiddleOf(vinyl, view, g_transform.copy);
+        if (d.start.x < m.x - 12) g_transform.wide = -1;
+        if (d.start.y > m.y + 12) g_transform.tall = -1;
+      }
+    }
+  }
+  Transform& t = g_transform;
+  if (t.screen && t.screen == Ld32(kTransform)) {
+    if (d.moved && !t.going) t.going = true, t.last = d.at;  // (what the finger needed to become a drag isn't taken)
+    else if (d.moved) TransformTo(t, d.at);
+    if (!d.down) t = {};
+  }
+  if ((turn.dx || turn.dy) && TransformInFront(LookAtFront(engine))) {
+    const uint32_t c = CameraOf(Ld32(kTransform));
+    if (!c || !Ld32(c + 0xA0)) return;
+    StF(c + 0xB4, std::fmod(LdF(c + 0xB4) + turn.dx * 0.25f + 720, 360.f));
+    StF(c + 0xB0, std::clamp(LdF(c + 0xB0) + turn.dy * 0.15f, 90.f, 125.f));
+  }
+}
+
+// A tap on Move, Scale, Rotate or Skew.
+bool TapTransform(const Front& front, Point at) {
+  const uint32_t screen = TransformInFront(front);
+  if (!screen) return false;
+  for (uint32_t tab = 0; tab < std::min<uint32_t>(Ld8(screen + 0x55), 4); tab++)
+    for (const auto& part : kTabParts)
+      for (const auto& b : front.boxes) {
+        if (Ld32(b.first + 0x10) != part[tab] || !b.second.Has(at)) continue;
+        PS_LOG("touch", "tap at %.0f, %.0f: tab %u", at.x, at.y, tab);
+        if (Ld32(screen + 0x28) == tab) return true;
+        St32(screen + 0x28, tab);
+        Guest call;
+        call(kPlaySound, {Ld32(kSound), 8});
+        call(kShowTab, {screen, tab});
+        return true;
+      }
+  return false;
+}
+
+// A finger that moves, each frame.
+void DragFrame(uint32_t engine) {
+  Drag d;
+  {
+    std::lock_guard<std::mutex> l(g_mu);
+    d = g_drag;
+    g_drag.began = g_drag.moved = false;
+  }
+  TransformFrame(engine, d);
+  if (d.began) {
+    g_colours = {};
+    if (Ld32(kColours)) g_colours = ColoursAt(LookAtFront(engine), d.start);
+    if (g_colours.on != Colour::None) PS_LOG("touch", "drag from %.0f, %.0f: %s", d.start.x, d.start.y, g_colours.on == Colour::Hue ? "the hue bar" : "the colours");
+  }
+  if (g_colours.on == Colour::None) return;
+  if (Ld32(kColours) != g_colours.screen) g_colours = {};  // (left meanwhile)
+  else if (d.began || d.moved) SetColour(g_colours, d.at, d.began);
+  if (!d.down) g_colours = {};
 }
 
 // A tap, on the game's thread before the menus' update.
@@ -503,12 +872,18 @@ void StartTap(uint32_t engine, Point at) {
     g_keyboard.asked++;
     return;
   }
+  const Colours colour = under ? Colours() : ColoursAt(front, at);
+  if (colour.on != Colour::None && best && colour.away < best->rect.Distance(at)) best = nullptr;  // (LT and RT are close to the hue bar)
   if (best && (best->rect.Has(at) || !under)) {
     PS_LOG("touch", "tap at %.0f, %.0f: button %04X %u", at.x, at.y, best->button, best->trigger);
     Press(best->button, best->trigger);
     return;
   }
-  if (TapRewardCar(front, at)) return;
+  if (TapRewardCar(front, at) || TapRepair(front, at) || TapTransform(front, at)) return;
+  if (colour.on != Colour::None) {
+    PS_LOG("touch", "tap at %.0f, %.0f: a colour", at.x, at.y);
+    return SetColour(colour, at, true);
+  }
   if (OnlyGoesOn(front) || RewardTaken(front)) {
     PS_LOG("touch", "tap at %.0f, %.0f: A, all there is in%s", at.x, at.y, front.names.c_str());
     Press(kPadA, 0);
@@ -701,6 +1076,40 @@ void TouchTap(double x, double y, double w, double h) {
   if (g_taps.size() < 4) g_taps.push_back({{float((x - w / 2) * unit), float((y - h / 2) * unit)}, Clock::now()});
 }
 
+void TouchDrag(DragStep step, double x, double y, double w, double h) {
+  if (!(w > 0) || !(h > 0)) return;
+  const double unit = std::max(kWidth / w, kHeight / h);
+  const Point at{float((x - w / 2) * unit), float((y - h / 2) * unit)};
+  std::lock_guard<std::mutex> l(g_mu);
+  if (step == DragStep::Begin) g_drag = {true, true, false, at, at};
+  else if (g_drag.down) g_drag.at = at, g_drag.moved = true;
+  if (step == DragStep::End) g_drag.down = false;
+}
+
+void TouchTurn(double dx, double dy, double w, double h) {
+  if (!(w > 0) || !(h > 0)) return;
+  const double unit = std::max(kWidth / w, kHeight / h);
+  std::lock_guard<std::mutex> l(g_mu);
+  g_turn.dx += float(dx * unit), g_turn.dy += float(dy * unit);
+}
+void TouchFingers(int fingers, double x, double y, double movedX, double movedY, double w, double h) {
+  static struct { int fingers = 0; bool dragging = false; double x = 0, y = 0, fromX = 0, fromY = 0; } f;  // (the app's main thread)
+  const bool first = !f.fingers;
+  if (fingers != f.fingers) {
+    if (f.dragging) TouchDrag(DragStep::End, f.x, f.y, w, h);
+    f = {fingers, false, x, y, x - (first ? movedX : 0), y - (first ? movedY : 0)};
+  } else if (fingers == 2) {
+    TouchTurn(x - f.x, y - f.y, w, h);
+  }
+  // A finger that stays after two drags once it has moved a bit: both are never lifted at quite the same time.
+  if (fingers == 1 && !f.dragging && (first || std::hypot(x - f.fromX, y - f.fromY) >= 10)) {
+    TouchDrag(DragStep::Begin, f.fromX, f.fromY, w, h);
+    f.dragging = true;
+  }
+  if (f.dragging) TouchDrag(DragStep::Move, x, y, w, h);
+  f.x = x, f.y = y;
+}
+
 PadState TouchPad(uint32_t user, const PadState& pad) {
   if (user != 0) return pad;
   PadState s = pad;
@@ -773,6 +1182,10 @@ void TouchReset() {
   g_keyboard = {};
   g_keyboardDone = g_keyboardCancel = false;
   g_taps.clear();
+  g_drag = {};
+  g_transform = {};
+  g_turn = {};
+  g_colours = {};
   g_buttons = 0;
   g_ownPad = g_tapped = false;
   g_skipStart = false;
@@ -860,6 +1273,7 @@ PPC_FUNC(sub_824D36B8) {
   KeyboardFrame(engine);
   NoteDriving(engine);
   PauseIfHeld();
+  DragFrame(engine);
   if (g_step == Step::None) {
     Point at;
     bool tap = false;
@@ -925,6 +1339,18 @@ PPC_FUNC(sub_824D50C8) {
 
 // The career map's messages: (screen, message, object, ...). The first tap on a
 // hub goes to it, as the stick does, the second opens it.
+// (vinyl, what, steps): a step of the stick there, or a finger's. The game lets the skew go round below 0 but not above
+// 127: by finger it does both.
+PPC_FUNC_IMPL(__imp__sub_82777A50);
+PPC_FUNC(sub_82777A50) {
+  if (g_what >= 0) {
+    const int skew = Ld8(ctx.r3.u32 + 0x2B) & 127;
+    ctx.r4.s64 = g_what;
+    ctx.r5.s64 = g_what == 3 ? ((skew + g_steps) & 127) - skew : g_steps;
+  }
+  __imp__sub_82777A50(ctx, base);
+}
+
 PPC_FUNC_IMPL(__imp__sub_8279DA30);
 PPC_FUNC(sub_8279DA30) {
   uint32_t row = 0;
