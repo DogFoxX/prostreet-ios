@@ -2007,6 +2007,8 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   BOOL _matchedRefresh;  // Match Screen Refresh Rate applies (30 or 48 fps)
   int _matchStep;        // at 48 fps: 0 watching whether 48 Hz is given, 1 told (even or not), and watched no more
   int _matchTicks, _matchUnevenWindows;
+  int _askedHz;          // the rate last asked of iOS for the screen (0: none yet; below 0: not matched)
+  int _askWay, _askSerial;  // how 48 Hz was asked for (askFor48), and which time
   CFTimeInterval _matchStart;
   uint64_t _matchEven, _matchUneven;
   PSPerfOverlay* _overlay;
@@ -2858,12 +2860,51 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   // (0.1.2). Whether 48 Hz is given is watched and logged (judgeMatch).
   _matchedRefresh = PSSettings.shared.matchRefresh && PSSettings.screenIs120Hz && (fps == 30 || fps == 48);
   _matchStart = 0;
+  const int askedHz = _askedHz;
+  _askedHz = _matchedRefresh ? int(fps) : -int(fps);  // (below 0: not matched)
+  if (_askedHz == 48) {
+    // Asked for first thing, 48 Hz is given. After another rate it may not be (Undercover's screen stayed at 60).
+    if (askedHz != 48) [self askFor48:askedHz ? 1 : 0];
+    return;
+  }
+  _askSerial++;
   if (_matchedRefresh && fps == 30) _link.preferredFrameRateRange = CAFrameRateRangeMake(30, 30, 30);
-  else if (_matchedRefresh) _link.preferredFrameRateRange = CAFrameRateRangeMake(48, 48, 48);
   else if (fps == 48 || fps == 120) _link.preferredFrameRateRange = CAFrameRateRangeMake(80, 120, 120);
   else if (fps == 60) _link.preferredFrameRateRange = CAFrameRateRangeMake(60, 60, 60);
   else if (fps == 80) _link.preferredFrameRateRange = CAFrameRateRangeMake(80, 80, 80);  // (no other rate shows it evenly; 0.1.1 was given it)
   else _link.preferredFrameRateRange = CAFrameRateRangeMake(30, 60, 60);
+}
+
+// Asks for 48 Hz: 0 as it is, 1 after a second at 120 (from there it is given), 2 with a new
+// display link, 3 after a second at 30. judgeMatch goes on to the next way when one isn't given.
+- (void)askFor48:(int)way {
+  static const char* const kWays[] = {"as it is", "after 1 s at 120 Hz", "with a new display link", "after 1 s at 30 Hz"};
+  _askWay = way;
+  const int serial = ++_askSerial;
+  _matchStep = _matchUnevenWindows = 0;
+  _matchStart = 0;
+  PS_LOG("perf", "screen rate: asking for 48 Hz, %s", kWays[way]);
+  const CAFrameRateRange want = CAFrameRateRangeMake(48, 48, 48);
+  if (way == 2) {
+    [_link invalidate];
+    _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
+    _link.preferredFrameRateRange = want;
+    [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    return;
+  }
+  if (way == 0) {
+    _link.preferredFrameRateRange = want;
+    return;
+  }
+  _link.preferredFrameRateRange = way == 1 ? CAFrameRateRangeMake(120, 120, 120) : CAFrameRateRangeMake(30, 30, 30);
+  __weak PSGame* weakSelf = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+    PSGame* me = weakSelf;
+    if (!me || me->_quitting || !me->_link || me->_askSerial != serial) return;  // (another rate since)
+    me->_link.preferredFrameRateRange = want;
+    me->_matchUnevenWindows = 0;
+    me->_matchStart = 0;
+  });
 }
 
 // Match Screen Refresh Rate at 48 fps, and 80 fps: whether the frames come evenly, in
@@ -2891,6 +2932,12 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   PS_LOG("perf", "screen rate: asked for %u Hz, the display link ran at %.0f Hz and %.0f%% of frames were even%s", fps, hz,
          100.0 * e / (e + u), isEven ? "" : ": iOS doesn't give that here");
   _matchStep = 1;
+  if (!isEven && fps == 48 && _askWay < 3) {  // (after this call: the link it came from may go)
+    const int serial = _askSerial, way = _askWay + 1;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (!self->_quitting && self->_link && self->_askSerial == serial) [self askFor48:way];
+    });
+  }
 }
 
 // The in-game menu changed a setting: it takes effect from the next frame.
