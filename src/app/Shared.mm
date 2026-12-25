@@ -10,6 +10,7 @@
 
 #include "touch_layout.h"
 #include "../core/log.h"
+#include "../core/profiles.h"
 #include "../runtime/remap.h"
 
 // What @available calls for versions newer than the one the app is built for. It is
@@ -157,6 +158,7 @@ NSString* PSPlayTime(int64_t s) {
 @implementation PSSettings {
   NSMutableDictionary<NSString*, NSString*>* _modOptions;
   NSMutableSet<NSString*>* _cheats;  // the ones that are on
+  NSString* _profileDir;             // whose own settings are in use; nil: nobody's
 }
 
 + (NSArray<NSString*>*)cheatNames {
@@ -248,138 +250,8 @@ static NSDictionary* TouchScales(NSDictionary* saved) {
     NSData* data = [NSData dataWithContentsOfFile:PSSettingsPath()];
     NSDictionary* d = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
     if ([d isKindOfClass:NSDictionary.class]) {
-      s.showFpsCounter = [d[@"showFpsCounter"] boolValue];
-      if ([@[ @"left", @"right" ] containsObject:d[@"fpsCounterPosition"]]) s.fpsCounterPosition = d[@"fpsCounterPosition"];
-      if ([@[ @"off", @"minimal", @"detailed", @"custom" ] containsObject:d[@"performanceOverlay"]])
-        s.performanceOverlay = d[@"performanceOverlay"];
-      if ([d[@"hiddenOverlayMetrics"] isKindOfClass:NSArray.class]) {
-        NSMutableSet* hidden = [NSMutableSet setWithArray:PSSettings.overlayMetrics];
-        NSMutableSet* saved = [NSMutableSet setWithArray:d[@"hiddenOverlayMetrics"]];
-        if ([saved containsObject:@"MetalFX Upscaled"]) [saved addObject:@"MetalFX Upscaling"];  // (its name up to 0.0.9 b26)
-        [hidden intersectSet:saved];
-        s.hiddenOverlayMetrics = hidden;
-      }
-      NSDictionary* o = d[@"performanceOverlayPosition"];
-      if ([o isKindOfClass:NSDictionary.class] && [o[@"x"] isKindOfClass:NSNumber.class] &&
-          [o[@"y"] isKindOfClass:NSNumber.class]) {
-        s.overlayMoved = YES;
-        s.overlayOrigin = CGPointMake([o[@"x"] doubleValue], [o[@"y"] doubleValue]);
-      }
-      if ([d[@"overlayOpacity"] isKindOfClass:NSNumber.class])
-        s.overlayOpacity = std::clamp<NSInteger>(lround([d[@"overlayOpacity"] doubleValue] / 5) * 5, 5, 100);
-      s.skipStartupVideos = [d[@"skipStartupVideos"] boolValue];
-      s.skipStartScreen = [d[@"skipStartScreen"] boolValue];
-      s.skipCareerVideos = [d[@"skipCareerVideos"] boolValue];
-      if ([@[ @"off", @"noob", @"sharp" ] containsObject:d[@"handlingMod"]]) s.handlingMod = d[@"handlingMod"];
-      s.multiUnlocker = [d[@"multiUnlocker"] boolValue];
-      s.economyMod = [d[@"economyMod"] boolValue];
-      NSDictionary* options = d[@"modOptions"];
-      // (0.0.9 b18 saved its default, Ryo, even if the mod was never on)
-      if ([@[ @"ryo", @"grinder", @"sponsor", @"sheik" ] containsObject:d[@"economyDifficulty"]] && (options || s.economyMod))
-        s.economyDifficulty = d[@"economyDifficulty"];
-      if ([options isKindOfClass:NSDictionary.class])
-        for (NSString* name in PSSettings.modOptionValues) [s setModOption:name to:options[name]];
-      // (until 0.1.0 b11: one of two mods. Free Premium Cars is now Multi Unlocker with free cars and nothing else)
-      if (!d[@"multiUnlocker"] && [d[@"unlockablesMod"] isKindOfClass:NSString.class]) {
-        s.multiUnlocker = ![d[@"unlockablesMod"] isEqualToString:@"off"];
-        if ([d[@"unlockablesMod"] isEqualToString:@"free"]) {
-          [s setModOption:@"unlockerBoosterCars" to:@"on"];
-          [s setModOption:@"unlockerBoosterPrices" to:@"free"];
-          [s setModOption:@"unlockerBoosterUnlock" to:@"start"];
-          [s setModOption:@"unlockerCollectorCars" to:@"off"];
-          [s setModOption:@"unlockerCollectorDays" to:@"off"];
-        }
-      }
-      s.hardcoreKings = [d[@"hardcoreKings"] boolValue];
-      s.steeringFix = [d[@"steeringFix"] boolValue];
-      s.hoodCam = [d[@"hoodCam"] boolValue];
-      s.hdUi = [d[@"hdUi"] boolValue];
-      s.hdLiveries = [d[@"hdLiveries"] boolValue];
-      if ([d[@"cheats"] isKindOfClass:NSArray.class])
-        for (NSString* name in PSSettings.cheatNames) [s setCheat:name on:[d[@"cheats"] containsObject:name]];
-      if ([d[@"renderScale"] isKindOfClass:NSNumber.class]) {
-        s.renderScale = std::clamp<NSInteger>(lround([d[@"renderScale"] doubleValue] / 5) * 5, 25, 200);
-      } else if ([d[@"resolutionScale"] isKindOfClass:NSString.class]) {  // (the old setting: a factor, "game" or "native")
-        NSString* v = d[@"resolutionScale"];
-        double f = [v isEqualToString:@"game"] ? 1 : v.doubleValue;
-        if ([v isEqualToString:@"native"]) {
-          CGSize px = UIScreen.mainScreen.nativeBounds.size;
-          f = std::min(px.width, px.height) / 720.0;
-        }
-        if (f > 0) s.renderScale = std::clamp<NSInteger>(lround(f * 100 / 5) * 5, 25, 200);
-      }
-      NSString* aa = d[@"antiAliasing"];
-      if ([aa isEqual:@"game"]) aa = @"msaa2x";
-      if ([PSSettings.antiAliasingModes containsObject:aa]) s.antiAliasing = aa;
-      if ([PSSettings.anisotropicFilterings containsObject:d[@"anisotropicFiltering"]])
-        s.anisotropicFiltering = d[@"anisotropicFiltering"];
-      s.upscaling = [d[@"upscaling"] boolValue];
-      if ([PSSettings.upscalingTargets containsObject:d[@"upscalingTarget"]]) s.upscalingTarget = d[@"upscalingTarget"];
-      if ([@[ @300, @200, @100, @75, @50 ] containsObject:d[@"reflectionScale"]]) {
-        s.reflectionScale = [d[@"reflectionScale"] integerValue];
-      } else if ([d[@"reflectionResolution"] isKindOfClass:NSNumber.class]) {
-        // (b15-b36: pixel caps) by intent: High (Game) -> Normal, Medium (1024) -> Low, Low (768) -> Very Low
-        NSNumber* old = @{@0 : @100, @1024 : @75, @768 : @50}[d[@"reflectionResolution"]];
-        if (old) s.reflectionScale = old.integerValue;
-      }
-      if ([@[ @200, @150, @100, @75, @50, @0 ] containsObject:d[@"shadowQuality"]]) {
-        s.shadowQuality = [d[@"shadowQuality"] integerValue];
-      } else if ([d[@"shadowResolution"] isKindOfClass:NSNumber.class]) {
-        // (up to 0.0.9 b6: pixel caps) by intent: High (Game) -> Normal, Medium (1024) -> Low, Low (768) -> Very Low
-        NSNumber* old = @{@0 : @100, @1024 : @75, @768 : @50}[d[@"shadowResolution"]];
-        if (old) s.shadowQuality = old.integerValue;
-      }
-      if ([@[ @"game", @"fill" ] containsObject:d[@"aspectRatio"]]) s.aspectRatio = d[@"aspectRatio"];
-      if ([@[ @30, @48, @60, @80, @120 ] containsObject:d[@"frameRate"]]) s.frameRate = [d[@"frameRate"] integerValue];
-      else if ([d[@"frameRate"] isEqual:@40]) s.frameRate = 48;  // (the 40 fps limit before 0.1.2)
-      if ([d[@"matchRefresh"] isKindOfClass:NSNumber.class]) s.matchRefresh = [d[@"matchRefresh"] boolValue];
-      s.frameBuffer = [d[@"frameBuffer"] boolValue];
-      s.tripleBuffer = [d[@"tripleBuffer"] boolValue];
-      if ([d[@"motionBlur"] isKindOfClass:NSNumber.class]) s.motionBlur = [d[@"motionBlur"] boolValue];
-      if ([d[@"extendMipmaps"] isKindOfClass:NSNumber.class]) s.extendMipmaps = [d[@"extendMipmaps"] boolValue];
-      s.holdLateFrames = [d[@"holdLateFrames"] boolValue];
-      if ([d[@"rumble"] isKindOfClass:NSNumber.class]) s.rumble = [d[@"rumble"] boolValue];
-      if ([d[@"rumbleStrength"] isKindOfClass:NSNumber.class])
-        s.rumbleStrength = std::clamp(round([d[@"rumbleStrength"] doubleValue] * 2) / 2, 0.0, 16.0);
-      if ([PSSettings.deadzones containsObject:d[@"leftStickDeadzone"]]) s.leftStickDeadzone = d[@"leftStickDeadzone"];
-      if ([PSSettings.deadzones containsObject:d[@"rightStickDeadzone"]]) s.rightStickDeadzone = d[@"rightStickDeadzone"];
-      if ([PSSettings.performancePresets containsObject:d[@"performancePreset"]]) s.performancePreset = d[@"performancePreset"];
-      if ([@[ @0, @30, @48, @60 ] containsObject:d[@"customEcoresUpTo"]]) s.customEcoresUpTo = [d[@"customEcoresUpTo"] integerValue];
-      if ([@[ @30, @48, @60, @0 ] containsObject:d[@"customReflectionRate"]])
-        s.customReflectionRate = [d[@"customReflectionRate"] integerValue];
-      if ([d[@"customMenus30"] isKindOfClass:NSNumber.class]) s.customMenus30 = [d[@"customMenus30"] boolValue];
-      if ([@[ @0, @30, @48, @60 ] containsObject:d[@"customFairCap"]]) s.customFairCap = [d[@"customFairCap"] integerValue];
-      if ([@[ @0, @30, @48 ] containsObject:d[@"customSeriousCap"]]) s.customSeriousCap = [d[@"customSeriousCap"] integerValue];
-      if ([@[ @0, @30, @48, @60 ] containsObject:d[@"customBattery50Cap"]])
-        s.customBattery50Cap = [d[@"customBattery50Cap"] integerValue];
-      if ([@[ @0, @30, @48 ] containsObject:d[@"customBattery20Cap"]])
-        s.customBattery20Cap = [d[@"customBattery20Cap"] integerValue];
-      if ([@[ @"off", @"normal", @"debug" ] containsObject:d[@"logLevel"]]) s.logLevel = d[@"logLevel"];
-      if ([d[@"gyroSteering"] isKindOfClass:NSNumber.class]) s.gyroSteering = [d[@"gyroSteering"] boolValue];
-      if ([PSSettings.gyroRotations containsObject:d[@"gyroMaxRotation"]])  // (up to 0.1.2: 45..1080, gone)
-        s.gyroMaxRotation = [d[@"gyroMaxRotation"] integerValue];
-      if ([d[@"gyroDeadzone"] isKindOfClass:NSNumber.class])
-        s.gyroDeadzone = std::clamp(round([d[@"gyroDeadzone"] doubleValue] * 10) / 10, 0.0, 2.0);
-      if ([d[@"gyroRollOverlay"] isKindOfClass:NSNumber.class]) s.gyroRollOverlay = [d[@"gyroRollOverlay"] boolValue];
-      if ([PSSettings.touchSteerings containsObject:d[@"touchSteering"]]) s.touchSteering = d[@"touchSteering"];
-      if ([d[@"phoneVibration"] isKindOfClass:NSNumber.class]) s.phoneVibration = [d[@"phoneVibration"] boolValue];
-      if ([d[@"dragLaunchControl"] isKindOfClass:NSNumber.class]) s.dragLaunchControl = [d[@"dragLaunchControl"] boolValue];
-      if ([d[@"touchOpacity"] isKindOfClass:NSNumber.class])
-        s.touchOpacity = std::clamp<NSInteger>(lround([d[@"touchOpacity"] doubleValue] / 5) * 5, 10, 100);
-      if ([d[@"touchScale"] isKindOfClass:NSNumber.class])
-        s.touchScale = std::clamp<NSInteger>(lround([d[@"touchScale"] doubleValue] / touch::kStepPercent) * touch::kStepPercent,
-                                             touch::kLeastPercent, touch::kMostPercent);  // (0.1.6: 10..200 by 1)
-      if ([d[@"touchScales"] isKindOfClass:NSDictionary.class]) s.touchScales = TouchScales(d[@"touchScales"]);
-      if ([d[@"touchLayouts"] isKindOfClass:NSDictionary.class]) s.touchLayouts = TouchLayouts(d[@"touchLayouts"]);
-      if ([d[@"driveBinds"] isKindOfClass:NSDictionary.class]) {
-        NSMutableDictionary* binds = [PSSettings.defaultDriveBinds mutableCopy];
-        NSMutableSet* known = [NSMutableSet set];
-        for (const rt::DriveControlInfo& c : rt::kDriveControls) [known addObject:@(c.id)];
-        NSDictionary* saved = d[@"driveBinds"];
-        for (NSString* action in binds.allKeys)
-          if ([known containsObject:saved[action]]) binds[action] = saved[action];
-        s.driveBinds = binds;
-      }
+      [s readShared:d];
+      [s readProfile:d];  // (there until a profile takes them: useProfile:of:)
     } else {
       [s save];
     }
@@ -387,8 +259,161 @@ static NSDictionary* TouchScales(NSDictionary* saved) {
   return s;
 }
 
+// From settings.json, over the defaults.
+- (void)readShared:(NSDictionary*)d {
+  self.showFpsCounter = [d[@"showFpsCounter"] boolValue];
+  if ([@[ @"left", @"right" ] containsObject:d[@"fpsCounterPosition"]]) self.fpsCounterPosition = d[@"fpsCounterPosition"];
+  if ([@[ @"off", @"minimal", @"detailed", @"custom" ] containsObject:d[@"performanceOverlay"]])
+    self.performanceOverlay = d[@"performanceOverlay"];
+  if ([d[@"hiddenOverlayMetrics"] isKindOfClass:NSArray.class]) {
+    NSMutableSet* hidden = [NSMutableSet setWithArray:PSSettings.overlayMetrics];
+    NSMutableSet* saved = [NSMutableSet setWithArray:d[@"hiddenOverlayMetrics"]];
+    if ([saved containsObject:@"MetalFX Upscaled"]) [saved addObject:@"MetalFX Upscaling"];  // (its name up to 0.0.9 b26)
+    [hidden intersectSet:saved];
+    self.hiddenOverlayMetrics = hidden;
+  }
+  NSDictionary* o = d[@"performanceOverlayPosition"];
+  if ([o isKindOfClass:NSDictionary.class] && [o[@"x"] isKindOfClass:NSNumber.class] &&
+      [o[@"y"] isKindOfClass:NSNumber.class]) {
+    self.overlayMoved = YES;
+    self.overlayOrigin = CGPointMake([o[@"x"] doubleValue], [o[@"y"] doubleValue]);
+  }
+  if ([d[@"overlayOpacity"] isKindOfClass:NSNumber.class])
+    self.overlayOpacity = std::clamp<NSInteger>(lround([d[@"overlayOpacity"] doubleValue] / 5) * 5, 5, 100);
+  if ([d[@"renderScale"] isKindOfClass:NSNumber.class]) {
+    self.renderScale = std::clamp<NSInteger>(lround([d[@"renderScale"] doubleValue] / 5) * 5, 25, 200);
+  } else if ([d[@"resolutionScale"] isKindOfClass:NSString.class]) {  // (the old setting: a factor, "game" or "native")
+    NSString* v = d[@"resolutionScale"];
+    double f = [v isEqualToString:@"game"] ? 1 : v.doubleValue;
+    if ([v isEqualToString:@"native"]) {
+      CGSize px = UIScreen.mainScreen.nativeBounds.size;
+      f = std::min(px.width, px.height) / 720.0;
+    }
+    if (f > 0) self.renderScale = std::clamp<NSInteger>(lround(f * 100 / 5) * 5, 25, 200);
+  }
+  NSString* aa = d[@"antiAliasing"];
+  if ([aa isEqual:@"game"]) aa = @"msaa2x";
+  if ([PSSettings.antiAliasingModes containsObject:aa]) self.antiAliasing = aa;
+  if ([PSSettings.anisotropicFilterings containsObject:d[@"anisotropicFiltering"]])
+    self.anisotropicFiltering = d[@"anisotropicFiltering"];
+  self.upscaling = [d[@"upscaling"] boolValue];
+  if ([PSSettings.upscalingTargets containsObject:d[@"upscalingTarget"]]) self.upscalingTarget = d[@"upscalingTarget"];
+  if ([@[ @300, @200, @100, @75, @50 ] containsObject:d[@"reflectionScale"]]) {
+    self.reflectionScale = [d[@"reflectionScale"] integerValue];
+  } else if ([d[@"reflectionResolution"] isKindOfClass:NSNumber.class]) {
+    // (b15-b36: pixel caps) by intent: High (Game) -> Normal, Medium (1024) -> Low, Low (768) -> Very Low
+    NSNumber* old = @{@0 : @100, @1024 : @75, @768 : @50}[d[@"reflectionResolution"]];
+    if (old) self.reflectionScale = old.integerValue;
+  }
+  if ([@[ @200, @150, @100, @75, @50, @0 ] containsObject:d[@"shadowQuality"]]) {
+    self.shadowQuality = [d[@"shadowQuality"] integerValue];
+  } else if ([d[@"shadowResolution"] isKindOfClass:NSNumber.class]) {
+    // (up to 0.0.9 b6: pixel caps) by intent: High (Game) -> Normal, Medium (1024) -> Low, Low (768) -> Very Low
+    NSNumber* old = @{@0 : @100, @1024 : @75, @768 : @50}[d[@"shadowResolution"]];
+    if (old) self.shadowQuality = old.integerValue;
+  }
+  if ([@[ @"game", @"fill" ] containsObject:d[@"aspectRatio"]]) self.aspectRatio = d[@"aspectRatio"];
+  if ([@[ @30, @48, @60, @80, @120 ] containsObject:d[@"frameRate"]]) self.frameRate = [d[@"frameRate"] integerValue];
+  else if ([d[@"frameRate"] isEqual:@40]) self.frameRate = 48;  // (the 40 fps limit before 0.1.2)
+  if ([d[@"matchRefresh"] isKindOfClass:NSNumber.class]) self.matchRefresh = [d[@"matchRefresh"] boolValue];
+  self.frameBuffer = [d[@"frameBuffer"] boolValue];
+  self.tripleBuffer = [d[@"tripleBuffer"] boolValue];
+  if ([d[@"motionBlur"] isKindOfClass:NSNumber.class]) self.motionBlur = [d[@"motionBlur"] boolValue];
+  if ([d[@"extendMipmaps"] isKindOfClass:NSNumber.class]) self.extendMipmaps = [d[@"extendMipmaps"] boolValue];
+  self.holdLateFrames = [d[@"holdLateFrames"] boolValue];
+  if ([PSSettings.performancePresets containsObject:d[@"performancePreset"]]) self.performancePreset = d[@"performancePreset"];
+  if ([@[ @0, @30, @48, @60 ] containsObject:d[@"customEcoresUpTo"]]) self.customEcoresUpTo = [d[@"customEcoresUpTo"] integerValue];
+  if ([@[ @30, @48, @60, @0 ] containsObject:d[@"customReflectionRate"]])
+    self.customReflectionRate = [d[@"customReflectionRate"] integerValue];
+  if ([d[@"customMenus30"] isKindOfClass:NSNumber.class]) self.customMenus30 = [d[@"customMenus30"] boolValue];
+  if ([@[ @0, @30, @48, @60 ] containsObject:d[@"customFairCap"]]) self.customFairCap = [d[@"customFairCap"] integerValue];
+  if ([@[ @0, @30, @48 ] containsObject:d[@"customSeriousCap"]]) self.customSeriousCap = [d[@"customSeriousCap"] integerValue];
+  if ([@[ @0, @30, @48, @60 ] containsObject:d[@"customBattery50Cap"]])
+    self.customBattery50Cap = [d[@"customBattery50Cap"] integerValue];
+  if ([@[ @0, @30, @48 ] containsObject:d[@"customBattery20Cap"]])
+    self.customBattery20Cap = [d[@"customBattery20Cap"] integerValue];
+  if ([@[ @"off", @"normal", @"debug" ] containsObject:d[@"logLevel"]]) self.logLevel = d[@"logLevel"];
+}
+
+// From a profile's file, over the defaults: the Game, Controls and Cheats tabs.
+- (void)readProfile:(NSDictionary*)saved {
+  // (it may come from a .zip: a value of another kind than the setting's is left out)
+  NSDictionary* kinds = [self profileDictionary];
+  NSMutableDictionary* d = [NSMutableDictionary dictionary];
+  for (NSString* key in saved) {
+    if ([key isEqualToString:@"unlockablesMod"]) d[key] = saved[key];  // (an old one, read below)
+    for (Class kind in @[ NSNumber.class, NSString.class, NSArray.class, NSDictionary.class ])
+      if ([kinds[key] isKindOfClass:kind] && [saved[key] isKindOfClass:kind]) d[key] = saved[key];
+  }
+  self.skipStartupVideos = [d[@"skipStartupVideos"] boolValue];
+  self.skipStartScreen = [d[@"skipStartScreen"] boolValue];
+  self.skipCareerVideos = [d[@"skipCareerVideos"] boolValue];
+  if ([@[ @"off", @"noob", @"sharp" ] containsObject:d[@"handlingMod"]]) self.handlingMod = d[@"handlingMod"];
+  self.multiUnlocker = [d[@"multiUnlocker"] boolValue];
+  self.economyMod = [d[@"economyMod"] boolValue];
+  NSDictionary* options = d[@"modOptions"];
+  // (0.0.9 b18 saved its default, Ryo, even if the mod was never on)
+  if ([@[ @"ryo", @"grinder", @"sponsor", @"sheik" ] containsObject:d[@"economyDifficulty"]] && (options || self.economyMod))
+    self.economyDifficulty = d[@"economyDifficulty"];
+  if ([options isKindOfClass:NSDictionary.class])
+    for (NSString* name in PSSettings.modOptionValues) [self setModOption:name to:options[name]];
+  // (until 0.1.0 b11: one of two mods. Free Premium Cars is now Multi Unlocker with free cars and nothing else)
+  if (!d[@"multiUnlocker"] && [d[@"unlockablesMod"] isKindOfClass:NSString.class]) {
+    self.multiUnlocker = ![d[@"unlockablesMod"] isEqualToString:@"off"];
+    if ([d[@"unlockablesMod"] isEqualToString:@"free"]) {
+      [self setModOption:@"unlockerBoosterCars" to:@"on"];
+      [self setModOption:@"unlockerBoosterPrices" to:@"free"];
+      [self setModOption:@"unlockerBoosterUnlock" to:@"start"];
+      [self setModOption:@"unlockerCollectorCars" to:@"off"];
+      [self setModOption:@"unlockerCollectorDays" to:@"off"];
+    }
+  }
+  self.hardcoreKings = [d[@"hardcoreKings"] boolValue];
+  self.steeringFix = [d[@"steeringFix"] boolValue];
+  self.hoodCam = [d[@"hoodCam"] boolValue];
+  self.hdUi = [d[@"hdUi"] boolValue];
+  self.hdLiveries = [d[@"hdLiveries"] boolValue];
+  if ([d[@"cheats"] isKindOfClass:NSArray.class])
+    for (NSString* name in PSSettings.cheatNames) [self setCheat:name on:[d[@"cheats"] containsObject:name]];
+  if ([d[@"rumble"] isKindOfClass:NSNumber.class]) self.rumble = [d[@"rumble"] boolValue];
+  if ([d[@"rumbleStrength"] isKindOfClass:NSNumber.class])
+    self.rumbleStrength = std::clamp(round([d[@"rumbleStrength"] doubleValue] * 2) / 2, 0.0, 16.0);
+  if ([PSSettings.deadzones containsObject:d[@"leftStickDeadzone"]]) self.leftStickDeadzone = d[@"leftStickDeadzone"];
+  if ([PSSettings.deadzones containsObject:d[@"rightStickDeadzone"]]) self.rightStickDeadzone = d[@"rightStickDeadzone"];
+  if ([d[@"gyroSteering"] isKindOfClass:NSNumber.class]) self.gyroSteering = [d[@"gyroSteering"] boolValue];
+  if ([PSSettings.gyroRotations containsObject:d[@"gyroMaxRotation"]])  // (up to 0.1.2: 45..1080, gone)
+    self.gyroMaxRotation = [d[@"gyroMaxRotation"] integerValue];
+  if ([d[@"gyroDeadzone"] isKindOfClass:NSNumber.class])
+    self.gyroDeadzone = std::clamp(round([d[@"gyroDeadzone"] doubleValue] * 10) / 10, 0.0, 2.0);
+  if ([d[@"gyroRollOverlay"] isKindOfClass:NSNumber.class]) self.gyroRollOverlay = [d[@"gyroRollOverlay"] boolValue];
+  if ([PSSettings.touchSteerings containsObject:d[@"touchSteering"]]) self.touchSteering = d[@"touchSteering"];
+  if ([d[@"phoneVibration"] isKindOfClass:NSNumber.class]) self.phoneVibration = [d[@"phoneVibration"] boolValue];
+  if ([d[@"dragLaunchControl"] isKindOfClass:NSNumber.class]) self.dragLaunchControl = [d[@"dragLaunchControl"] boolValue];
+  if ([d[@"touchOpacity"] isKindOfClass:NSNumber.class])
+    self.touchOpacity = std::clamp<NSInteger>(lround([d[@"touchOpacity"] doubleValue] / 5) * 5, 10, 100);
+  if ([d[@"touchScale"] isKindOfClass:NSNumber.class])
+    self.touchScale = std::clamp<NSInteger>(lround([d[@"touchScale"] doubleValue] / touch::kStepPercent) * touch::kStepPercent,
+                                         touch::kLeastPercent, touch::kMostPercent);  // (0.1.6: 10..200 by 1)
+  if ([d[@"touchScales"] isKindOfClass:NSDictionary.class]) self.touchScales = TouchScales(d[@"touchScales"]);
+  if ([d[@"touchLayouts"] isKindOfClass:NSDictionary.class]) self.touchLayouts = TouchLayouts(d[@"touchLayouts"]);
+  if ([d[@"driveBinds"] isKindOfClass:NSDictionary.class]) {
+    NSMutableDictionary* binds = [PSSettings.defaultDriveBinds mutableCopy];
+    NSMutableSet* known = [NSMutableSet set];
+    for (const rt::DriveControlInfo& c : rt::kDriveControls) [known addObject:@(c.id)];
+    NSDictionary* saved = d[@"driveBinds"];
+    for (NSString* action in binds.allKeys)
+      if ([known containsObject:saved[action]]) binds[action] = saved[action];
+    self.driveBinds = binds;
+  }
+}
+
 // What each setting is until it is changed. A new setting goes here too.
 - (void)setDefaults {
+  [self setSharedDefaults];
+  [self setProfileDefaults];
+}
+
+- (void)setSharedDefaults {
   self.showFpsCounter = NO;
   self.fpsCounterPosition = @"left";
   self.performanceOverlay = @"off";
@@ -396,20 +421,6 @@ static NSDictionary* TouchScales(NSDictionary* saved) {
   self.overlayOrigin = CGPointZero;
   self.overlayOpacity = 75;
   self.hiddenOverlayMetrics = [NSSet set];
-  self.skipStartupVideos = NO;
-  self.skipStartScreen = NO;
-  self.skipCareerVideos = NO;
-  self.handlingMod = @"off";
-  self.multiUnlocker = NO;
-  self.economyMod = NO;
-  self.economyDifficulty = @"grinder";
-  self.hardcoreKings = NO;
-  self.steeringFix = NO;
-  self.hoodCam = NO;
-  self.hdUi = NO;
-  self.hdLiveries = NO;
-  _modOptions = nil;
-  _cheats = nil;
   self.renderScale = 100;
   self.antiAliasing = @"off";
   self.anisotropicFiltering = @"off";
@@ -434,6 +445,24 @@ static NSDictionary* TouchScales(NSDictionary* saved) {
   self.customBattery50Cap = 48;
   self.customBattery20Cap = 30;
   self.logLevel = @"normal";
+}
+
+// The settings each profile has its own of.
+- (void)setProfileDefaults {
+  self.skipStartupVideos = NO;
+  self.skipStartScreen = NO;
+  self.skipCareerVideos = NO;
+  self.handlingMod = @"off";
+  self.multiUnlocker = NO;
+  self.economyMod = NO;
+  self.economyDifficulty = @"grinder";
+  self.hardcoreKings = NO;
+  self.steeringFix = NO;
+  self.hoodCam = NO;
+  self.hdUi = NO;
+  self.hdLiveries = NO;
+  _modOptions = nil;
+  _cheats = nil;
   self.rumble = YES;
   self.rumbleStrength = 1;
   self.leftStickDeadzone = @"default";
@@ -458,26 +487,18 @@ static NSDictionary* TouchScales(NSDictionary* saved) {
 }
 
 - (NSDictionary*)dictionary {
+  NSMutableDictionary* d = [[self sharedDictionary] mutableCopy];
+  [d addEntriesFromDictionary:[self profileDictionary]];
+  return d;
+}
+
+- (NSDictionary*)sharedDictionary {
   NSMutableDictionary* d = [@{
     @"showFpsCounter" : @(self.showFpsCounter),
     @"fpsCounterPosition" : self.fpsCounterPosition,
     @"performanceOverlay" : self.performanceOverlay,
     @"hiddenOverlayMetrics" : self.hiddenOverlayMetrics.allObjects,
     @"overlayOpacity" : @(self.overlayOpacity),
-    @"skipStartupVideos" : @(self.skipStartupVideos),
-    @"skipStartScreen" : @(self.skipStartScreen),
-    @"skipCareerVideos" : @(self.skipCareerVideos),
-    @"handlingMod" : self.handlingMod,
-    @"multiUnlocker" : @(self.multiUnlocker),
-    @"economyMod" : @(self.economyMod),
-    @"economyDifficulty" : self.economyDifficulty,
-    @"hardcoreKings" : @(self.hardcoreKings),
-    @"steeringFix" : @(self.steeringFix),
-    @"hoodCam" : @(self.hoodCam),
-    @"hdUi" : @(self.hdUi),
-    @"hdLiveries" : @(self.hdLiveries),
-    @"modOptions" : _modOptions ?: @{},
-    @"cheats" : [_cheats.allObjects sortedArrayUsingSelector:@selector(compare:)] ?: @[],
     @"renderScale" : @(self.renderScale),
     @"antiAliasing" : self.antiAliasing,
     @"anisotropicFiltering" : self.anisotropicFiltering,
@@ -502,6 +523,30 @@ static NSDictionary* TouchScales(NSDictionary* saved) {
     @"customBattery50Cap" : @(self.customBattery50Cap),
     @"customBattery20Cap" : @(self.customBattery20Cap),
     @"logLevel" : self.logLevel,
+  } mutableCopy];
+  if (self.overlayMoved)
+    d[@"performanceOverlayPosition"] = @{@"x" : @(round(self.overlayOrigin.x)), @"y" : @(round(self.overlayOrigin.y))};
+  return d;
+}
+
+// What goes in the profile's own file. A new setting of the Game, Controls or Cheats tab goes here,
+// in setProfileDefaults and in readProfile: (which only reads what is here).
+- (NSDictionary*)profileDictionary {
+  return @{
+    @"skipStartupVideos" : @(self.skipStartupVideos),
+    @"skipStartScreen" : @(self.skipStartScreen),
+    @"skipCareerVideos" : @(self.skipCareerVideos),
+    @"handlingMod" : self.handlingMod,
+    @"multiUnlocker" : @(self.multiUnlocker),
+    @"economyMod" : @(self.economyMod),
+    @"economyDifficulty" : self.economyDifficulty,
+    @"hardcoreKings" : @(self.hardcoreKings),
+    @"steeringFix" : @(self.steeringFix),
+    @"hoodCam" : @(self.hoodCam),
+    @"hdUi" : @(self.hdUi),
+    @"hdLiveries" : @(self.hdLiveries),
+    @"modOptions" : _modOptions ?: @{},
+    @"cheats" : [_cheats.allObjects sortedArrayUsingSelector:@selector(compare:)] ?: @[],
     @"rumble" : @(self.rumble),
     @"rumbleStrength" : @(self.rumbleStrength),
     @"leftStickDeadzone" : self.leftStickDeadzone,
@@ -518,10 +563,7 @@ static NSDictionary* TouchScales(NSDictionary* saved) {
     @"touchScale" : @(self.touchScale),
     @"touchScales" : self.touchScales,
     @"driveBinds" : self.driveBinds,
-  } mutableCopy];
-  if (self.overlayMoved)
-    d[@"performanceOverlayPosition"] = @{@"x" : @(round(self.overlayOrigin.x)), @"y" : @(round(self.overlayOrigin.y))};
-  return d;
+  };
 }
 
 + (NSDictionary<NSString*, NSString*>*)defaultDriveBinds {
@@ -662,11 +704,45 @@ static NSDictionary* TouchScales(NSDictionary* saved) {
   return std::clamp(p, 0, 50) / 100.0;
 }
 
-- (void)save {
-  NSData* data = [NSJSONSerialization dataWithJSONObject:[self dictionary]
+static BOOL WriteSettings(NSDictionary* d, NSString* path) {
+  NSData* data = [NSJSONSerialization dataWithJSONObject:d
                                                  options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys
                                                    error:nil];
-  [data writeToFile:PSSettingsPath() atomically:YES];
+  const BOOL ok = [data writeToFile:path atomically:YES];
+  if (!ok) PS_LOG("app", "error: the settings couldn't be written to %s", PSStd(path).c_str());
+  return ok;
+}
+static NSString* ProfileSettings(NSString* dir) { return [dir stringByAppendingPathComponent:@(ps::kProfileSettings)]; }
+
+- (void)save {
+  if (!_profileDir) {
+    WriteSettings([self dictionary], PSSettingsPath());
+    return;
+  }
+  WriteSettings([self sharedDictionary], PSSettingsPath());
+  WriteSettings([self profileDictionary], ProfileSettings(_profileDir));
+}
+
+- (void)useProfile:(NSString*)dir of:(NSArray<NSString*>*)all {
+  if (!dir && !_profileDir) return;  // (still nobody: settings.json has them all)
+  if (!_profileDir) {
+    // The settings so far were nobody's own: each profile without a file of its own gets them. Only
+    // once all have them do they go from settings.json, so that this can be done again.
+    BOOL given = YES;
+    for (NSString* each in all) {
+      if ([NSFileManager.defaultManager fileExistsAtPath:ProfileSettings(each)]) continue;
+      const BOOL ok = WriteSettings([self profileDictionary], ProfileSettings(each));
+      PS_LOG("profile", "%s has settings of its own now%s", each.lastPathComponent.UTF8String, ok ? "" : ": failed");
+      given = given && ok;
+    }
+    if (!given) return;  // (as before, for everybody)
+    WriteSettings([self sharedDictionary], PSSettingsPath());
+  }
+  _profileDir = [dir copy];
+  [self setProfileDefaults];
+  NSData* data = dir ? [NSData dataWithContentsOfFile:ProfileSettings(dir)] : nil;
+  NSDictionary* d = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+  if ([d isKindOfClass:NSDictionary.class]) [self readProfile:d];
 }
 @end
 

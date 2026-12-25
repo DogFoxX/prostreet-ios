@@ -112,7 +112,8 @@ Nitrous Instant Refill, No Damage, Never Blow Engine, Infinite Repair Markers, A
 Touch driving controls and remapped controls need the game's own controls set to Configuration 1.
 
 **Also:** skip the startup videos, the Start screen and the career videos, profiles with play
-history that can be exported and imported, saves kept per profile, and a log with levels.
+history that can be exported and imported, saves and game, control and cheat settings kept per
+profile, and a log with levels.
 
 ## Building your own IPA
 

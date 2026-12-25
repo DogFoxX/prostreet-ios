@@ -463,8 +463,8 @@ static UIStackView* PSFact(NSString* caption, UILabel* value) {
 
 - (void)confirmDefaults {
   PSAlert* a = [[PSAlert alloc] initWithTitle:@"Reset all settings?"
-                                      message:@"Every tab goes back to its defaults, with mods and cheats off. Your profiles, saves, game, "
-                               @"update and DLC stay as they are."];
+                                      message:@"Every tab goes back to its defaults, with mods and cheats off. Other profiles keep their Game, "
+                               @"Controls and Cheats settings. Your profiles, saves, game, update and DLC stay as they are."];
   [a add:@"Cancel" style:UIAlertActionStyleCancel handler:nil];
   __weak PSLauncher* weakSelf = self;
   [a add:@"Reset" style:UIAlertActionStyleDestructive handler:^{
@@ -614,6 +614,11 @@ static std::string fs_name(const std::string& path) {
   if (![self.presentedViewController isKindOfClass:PSGame.class]) ps::PrepareProfiles(PSStd(PSSaveDir()));
   _profiles = ps::ListProfiles(PSStd(PSSaveDir()));
   _active = ps::ActiveProfile(PSStd(PSSaveDir()));
+  if (![self.presentedViewController isKindOfClass:PSGame.class]) {
+    NSMutableArray<NSString*>* dirs = [NSMutableArray array];
+    for (const ps::Profile& p : _profiles) [dirs addObject:PSNS(p.dir)];
+    [PSSettings.shared useProfile:_active.folder.empty() ? nil : PSNS(_active.dir) of:dirs];
+  }
   _dlc = ps::ScanDlc(PSStd(PSDlcDir()));
   _tuPath = rt::FindTitleUpdateFile(PSStd(PSRoot()));
   _applied = rt::ReadAppliedTitleUpdate(PSStd(PSAppliedTuDir()));
@@ -2570,7 +2575,7 @@ static int PSCopyStatus(int what, int stage, copyfile_state_t state, const char*
 
 - (void)confirmDelete:(const ps::Profile&)p {
   PSAlert* a = [[PSAlert alloc] initWithTitle:[NSString stringWithFormat:@"Delete %@?", PSNS(p.name)]
-                                      message:@"This also deletes its alias and careers. It can't be undone."];
+                                      message:@"This also deletes its alias, careers and settings. It can't be undone."];
   [a add:@"Cancel" style:UIAlertActionStyleCancel handler:nil];
   __weak PSLauncher* weakSelf = self;
   auto who = std::make_shared<ps::Profile>(p);

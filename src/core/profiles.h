@@ -1,6 +1,7 @@
 // The launcher's profiles: each is a player of its own, as a gamertag is on the
 // console, with its alias and careers in a folder of <root>/save:
 //   save/<name>/profile           its name and xuid, and when it was played
+//   save/<name>/settings.json     its own settings (the app's: PSSettings, src/app/Shared.h)
 //   save/<name>/ALIAS_<ALIAS>...  what the game writes (docs/SAVES.md)
 //   save/active.txt               the folder of the active one
 // Not while the game runs, all of it but the reading.
@@ -21,6 +22,8 @@ struct Profile {
   std::string folder;  // its folder's name, which names it in the calls below
   std::string dir;     // the whole path, for ReadSaveSummary and WriteCareerCash
 };
+
+constexpr char kProfileSettings[] = "settings.json";  // (goes along in a zip)
 
 // Its `profile` file, or `profile.txt` as it was called before 0.1.0 b3. Not a save.
 bool IsProfileInfo(const std::string& fileName);
