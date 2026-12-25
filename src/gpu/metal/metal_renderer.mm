@@ -41,6 +41,10 @@
 #include "../msl.h"
 #include "../texture.h"
 
+// (the Objective-C runtime's; what @autoreleasepool compiles to)
+extern "C" void* objc_autoreleasePoolPush(void);
+extern "C" void objc_autoreleasePoolPop(void* pool);
+
 namespace gpu {
 namespace {
 
@@ -1212,6 +1216,16 @@ class MetalRenderer final : public Renderer {
       dropped_[0] = dropped_[1] = dropped_[2] = wraps_ = 0;
       EvictTextures();
     }
+    RenewPool();
+  }
+
+  // What Metal hands out autoreleased (encoders, pass descriptors, drawables) is freed with the thread's pool, and
+  // the game's gpu thread, which draws all this, has none of its own: until 0.1.8-3 all of it stayed until the thread
+  // ended. One pool a frame, renewed here: nothing autoreleased is used past a frame's end.
+  static void RenewPool() {
+    static thread_local void* pool = nullptr;
+    if (pool) objc_autoreleasePoolPop(pool);
+    pool = objc_autoreleasePoolPush();
   }
 
  private:
