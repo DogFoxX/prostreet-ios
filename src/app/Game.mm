@@ -1097,6 +1097,23 @@ static UIView* PSMessageBox(UIView* content, UIEdgeInsets m, CGFloat opacity) {
   return box;
 }
 
+UIView* PSHoldNotice(NSString* text, UIColor* color, UIProgressView* bar) {
+  UILabel* label = [UILabel new];
+  label.text = text;
+  label.textColor = UIColor.whiteColor;
+  label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+  label.textAlignment = NSTextAlignmentCenter;
+  bar.progressTintColor = color;
+  bar.trackTintColor = [UIColor colorWithWhite:1 alpha:0.2];
+  UIStackView* content = [[UIStackView alloc] initWithArrangedSubviews:@[ label, bar ]];
+  content.axis = UILayoutConstraintAxisVertical;
+  content.spacing = 8;
+  UIView* box = PSMessageBox(content, UIEdgeInsetsMake(10, 16, 12, 16), 1);
+  box.userInteractionEnabled = NO;
+  [box.widthAnchor constraintGreaterThanOrEqualToConstant:240].active = YES;
+  return box;
+}
+
 // Menu rows are UIControls: let a vertical drag starting on a row scroll
 // instead of activating it. Leave tracking of the opacity slider to UIKit.
 @interface PSMenuScrollView : UIScrollView
@@ -2395,20 +2412,8 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
 // with a progress bar for the 3-second hold.
 - (void)showQuitNotice {
   if (_quitNotice) return;
-  UILabel* text = [UILabel new];
-  text.text = @"Keep holding to quit game";
-  text.textColor = UIColor.whiteColor;
-  text.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
-  text.textAlignment = NSTextAlignmentCenter;
   _quitProgress = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
-  _quitProgress.progressTintColor = PS_PRIMARY;
-  _quitProgress.trackTintColor = [UIColor colorWithWhite:1 alpha:0.2];
-  UIStackView* content = [[UIStackView alloc] initWithArrangedSubviews:@[ text, _quitProgress ]];
-  content.axis = UILayoutConstraintAxisVertical;
-  content.spacing = 8;
-  UIView* box = PSMessageBox(content, UIEdgeInsetsMake(10, 16, 12, 16), 1);
-  box.userInteractionEnabled = NO;
-  [box.widthAnchor constraintGreaterThanOrEqualToConstant:240].active = YES;
+  UIView* box = PSHoldNotice(@"Keep holding to quit game", PS_PRIMARY, _quitProgress);
   [_toasts insertArrangedSubview:box atIndex:0];
   _quitNotice = box;
 }

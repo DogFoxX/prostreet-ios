@@ -1,5 +1,6 @@
 #import "Shared.h"
 
+#import "LiveContainer.h"
 #import "PadNav.h"
 
 #import <Metal/Metal.h>
@@ -127,6 +128,7 @@ void PSLogStart(BOOL gameSession) {
          PSStd(pi.operatingSystemVersionString).c_str(), PSStd(PSFormatBytes(pi.physicalMemory)).c_str(),
          (unsigned long)pi.activeProcessorCount);
   PS_LOG("app", "root: %s", PSStd(PSRoot()).c_str());
+  PS_LOG("app", "run from LiveContainer: %s", PSInLiveContainer() ? "yes" : "no");
 }
 std::string PSStd(NSString* s) { return s ? std::string(s.fileSystemRepresentation) : std::string(); }
 NSString* PSNS(const std::string& s) { return [NSString stringWithUTF8String:s.c_str()] ?: @""; }

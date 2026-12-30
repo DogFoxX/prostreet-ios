@@ -9,6 +9,7 @@
 #import "Fold.h"
 #import "Game.h"
 #import "Gyro.h"
+#import "LiveContainer.h"
 #import "PadNav.h"
 #import "Remap.h"
 #import "Shared.h"
@@ -136,6 +137,9 @@ enum PSTab : NSInteger { kTabDisplay, kTabPerformance, kTabGame, kTabControls, k
   UIView* _hud;
   UILabel* _hudLabel;
   UIProgressView* _hudBar;
+  UIVisualEffectView* _returnCover;  // B is held to return to LiveContainer
+  UIProgressView* _returnBar;
+  BOOL _returning;
 
   ps::GameIsoInfo _iso;
   std::vector<ps::GameIsoInfo> _rejected;
@@ -161,6 +165,10 @@ enum PSTab : NSInteger { kTabDisplay, kTabPerformance, kTabGame, kTabControls, k
   _tabNames = @[ @"Display", @"Performance", @"Game", @"Controls", @"Cheats", @"System" ];  // (PSTab)
   [self buildHome];
   _pad = [[PSPadNav alloc] initWithRoot:self];
+  if (PSInLiveContainer()) {
+    __weak PSLauncher* weakSelf = self;
+    _pad.holdB = ^(double seconds) { [weakSelf heldToReturn:seconds]; };
+  }
 
   [NSNotificationCenter.defaultCenter addObserver:self
                                          selector:@selector(refresh)
@@ -287,6 +295,10 @@ static UIStackView* PSFact(NSString* caption, UILabel* value) {
   _foot = [[UIStackView alloc] initWithArrangedSubviews:@[ version, link ]];
   _foot.alignment = UIStackViewAlignmentCenter;
 
+  // Only when LiveContainer runs the app: at the very top left, above all else.
+  UIButton* back = PSInLiveContainer() ? [self liveContainerButton] : nil;
+  if (back) [self.view addSubview:back];
+
   // It scrolls on a screen too small for it.
   UIScrollView* scroll = [UIScrollView new];
   UIView* room = [UIView new];
@@ -301,7 +313,7 @@ static UIStackView* PSFact(NSString* caption, UILabel* value) {
   NSLayoutConstraint* high = [room.heightAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.heightAnchor];
   high.priority = UILayoutPriorityDefaultLow;
   [NSLayoutConstraint activateConstraints:@[
-    [scroll.topAnchor constraintEqualToAnchor:g.topAnchor],
+    [scroll.topAnchor constraintEqualToAnchor:back ? back.bottomAnchor : g.topAnchor],
     [scroll.leadingAnchor constraintEqualToAnchor:g.leadingAnchor],
     [scroll.trailingAnchor constraintEqualToAnchor:g.trailingAnchor],
     [scroll.bottomAnchor constraintEqualToAnchor:_foot.topAnchor constant:-4],
@@ -319,6 +331,11 @@ static UIStackView* PSFact(NSString* caption, UILabel* value) {
     [_foot.centerXAnchor constraintEqualToAnchor:g.centerXAnchor],
     [_foot.bottomAnchor constraintEqualToAnchor:g.bottomAnchor constant:-4],
   ]];
+  if (back)
+    [NSLayoutConstraint activateConstraints:@[
+      [back.topAnchor constraintEqualToAnchor:g.topAnchor],
+      [back.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:16],
+    ]];
   _upright = @[
     [_columns.widthAnchor constraintLessThanOrEqualToConstant:420],
     [_columns.topAnchor constraintEqualToAnchor:room.topAnchor constant:28],
@@ -329,6 +346,91 @@ static UIStackView* PSFact(NSString* caption, UILabel* value) {
   ];
   [self arrangeHome];
   [self registerForTraitChanges:@[ UITraitVerticalSizeClass.class ] withAction:@selector(arrangeHome)];
+}
+
+- (UIButton*)liveContainerButton {
+  UIButton* b = [UIButton buttonWithType:UIButtonTypeSystem];
+  b.translatesAutoresizingMaskIntoConstraints = NO;
+  [b setTitle:@"Return to LiveContainer" forState:UIControlStateNormal];
+  [b setImage:PSSymbol(@"chevron.backward", 15, UIImageSymbolWeightSemibold) forState:UIControlStateNormal];
+  b.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+  b.tintColor = PS_ACCENT;  // (the text too)
+  b.padSkip = YES;          // for touch only
+  b.contentEdgeInsets = UIEdgeInsetsMake(0, 8, 0, 14);
+  b.titleEdgeInsets = UIEdgeInsetsMake(0, 6, 0, -6);
+  [b.heightAnchor constraintEqualToConstant:44].active = YES;
+  [b addTarget:self action:@selector(returnToLiveContainer) forControlEvents:UIControlEventTouchUpInside];
+  return b;
+}
+
+- (void)returnToLiveContainer {
+  if (self.presentedViewController || _pad.blocked) return;  // (something is being copied or imported)
+  if (!PSReturnToLiveContainer()) [self returnFailed];
+}
+
+// B held for 3 seconds on the home screen (PadNav.h, holdB): as holding Select + Start quits the game,
+// but in the middle and with everything behind it blurred.
+- (void)heldToReturn:(double)seconds {
+  if (_returning) return;
+  if (seconds < 0) {
+    [self hideReturnNotice];
+    return;
+  }
+  if (seconds < 0.2) return;  // (only pressed)
+  if (!_returnCover) [self showReturnNotice];
+  [_returnBar setProgress:(float)std::min(seconds / 3, 1.0) animated:NO];
+  if (seconds < 3) return;
+  _returning = YES;  // the notice stays until LiveContainer has closed the app
+  if (!PSReturnToLiveContainer()) {
+    [self returnFailed];
+    return;
+  }
+  __weak PSLauncher* weakSelf = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [weakSelf returnFailed]; });
+}
+
+- (void)returnFailed {
+  _returning = NO;
+  [self hideReturnNotice];
+  [self alert:@"Couldn't return to LiveContainer" message:@"Close the app and open LiveContainer from the Home Screen."];
+}
+
+- (void)showReturnNotice {
+  UIVisualEffectView* cover = [[UIVisualEffectView alloc] initWithEffect:nil];
+  cover.translatesAutoresizingMaskIntoConstraints = NO;
+  _returnBar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+  UIView* box = PSHoldNotice(@"Keep holding to return to LiveContainer", PS_ACCENT, _returnBar);
+  [cover.contentView addSubview:box];
+  [self.view addSubview:cover];
+  [NSLayoutConstraint activateConstraints:@[
+    [cover.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+    [cover.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+    [cover.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+    [cover.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+    [box.centerXAnchor constraintEqualToAnchor:cover.centerXAnchor],
+    [box.centerYAnchor constraintEqualToAnchor:cover.centerYAnchor],
+    [box.widthAnchor constraintLessThanOrEqualToAnchor:cover.widthAnchor constant:-32],
+  ]];
+  _returnCover = cover;
+  box.alpha = 0;
+  [UIView animateWithDuration:0.2 animations:^{
+    cover.effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleDark];  // (a blur fades by its effect, not by alpha)
+    box.alpha = 1;
+  }];
+}
+
+- (void)hideReturnNotice {
+  UIVisualEffectView* cover = _returnCover;
+  if (!cover) return;
+  _returnCover = nil;
+  _returnBar = nil;
+  cover.userInteractionEnabled = NO;
+  [UIView animateWithDuration:0.2
+      animations:^{
+        cover.effect = nil;
+        cover.contentView.alpha = 0;
+      }
+      completion:^(BOOL) { [cover removeFromSuperview]; }];
 }
 
 - (void)arrangeHome {

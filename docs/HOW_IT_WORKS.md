@@ -129,7 +129,8 @@ what it asks for:
 
 - **The launcher** (`src/app/Launcher.mm`) finds the disc image, Title Update 2 and the DLC
   in the app's folder (visible in the Files app), manages profiles and their saves, and holds
-  the settings, mods and cheats.
+  the settings, mods and cheats. Run from LiveContainer, it also has a button that goes back
+  to it (`src/app/LiveContainer.mm`).
 - **The game's screen** (`src/app/Game.mm`) runs the game, shows the in-game menu and the
   performance overlay, and passes on controllers (GameController), touch and the gyro.
 - **Touch** (`src/runtime/touch_ui.cpp`): the game's menus still have the PC version's mouse
