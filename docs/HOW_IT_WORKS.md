@@ -77,7 +77,8 @@ pointer is an offset from one base address.
 A recompiled function can be replaced: they are weak symbols, so a function of the same
 name in `src/runtime/` takes its place and can call the original. Hooks inside a function
 are listed in `recomp/prostreet.toml`. That is how the runtime fixes bugs in the game, adds
-the mods and cheats, and runs the game's `memcpy` and `memset` natively.
+the mods and cheats, and runs the game's `memcpy` and `memset` and the busiest routines of its
+audio mixer (`guest_dsp.cpp`) natively.
 
 ## The console, re-created
 
@@ -97,7 +98,8 @@ emulation*:
   DLC. Each profile in the launcher appears to the game as its own Xbox profile.
 - **Audio** (`audio.cpp`, `app/Audio.mm`): the game mixes its own sound, as on the
   console. The runtime decodes its XMA streams with FFmpeg and plays the mix through iOS's
-  audio output.
+  audio output. It keeps about 32 ms of finished sound in reserve, so a mix that comes late
+  isn't heard.
 
 ## Graphics
 
@@ -110,8 +112,9 @@ what it asks for:
   (`src/gpu/shader.cpp`) and translated to Metal Shading Language (`src/gpu/msl.cpp`) the
   first time it is used, then compiled by Metal and kept. That takes long enough to be seen, so
   the app has a list of what the game uses (`assets/pipelines.txt`) and builds it all before the
-  game starts. Vertex shaders read vertex data straight from the game's memory, so nothing is
-  copied.
+  game starts. Pixel shaders are made with the alpha test only for the draws that use it, so the
+  GPU can skip hidden pixels for the rest. Vertex shaders read vertex data straight from the
+  game's memory, so nothing is copied.
 - **Textures.** The console stores textures tiled and big-endian, in formats of its own.
   They are untiled and converted for Metal (`src/gpu/texture.cpp`) and kept. The pages
   they are in are made read-only, so the renderer only looks at a texture again once the
@@ -134,9 +137,12 @@ what it asks for:
 - **The game's screen** (`src/app/Game.mm`) runs the game, shows the in-game menu and the
   performance overlay, and passes on controllers (GameController), touch and the gyro.
 - **Touch** (`src/runtime/touch_ui.cpp`): the game's menus still have the PC version's mouse
-  support, which taps are fed into. Its on-screen keyboard gets a text field of iOS's own.
+  support, which taps are fed into. Screens that ignore it, such as most of the garage, are
+  sent the controller's own steps instead, until the highlight is where the finger is. The
+  game's on-screen keyboard gets a text field of iOS's own.
 - **Gyro steering** (`src/app/Gyro.mm`, `src/runtime/gyro.cpp`): the phone's tilt is added to
-  the controller's left stick while driving.
+  the controller's left stick while driving, past the deadzone the game gives that stick. The
+  same reading can roll the game's driving camera, and turn the hood cameras into a corner.
 
 ## Mods and cheats
 

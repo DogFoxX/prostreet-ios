@@ -42,7 +42,9 @@ ProStreet as an `.iso`, with Title Update 2.
 
 1. **Download the IPA.** Get `ProStreet-<version>.ipa` from the
    [Releases](https://github.com/DogFoxX/prostreet-ios/releases) page.
-2. **Sideload it.** The IPA is unsigned: install it with the signing app of your choice.
+2. **Sideload it.** The IPA is unsigned: install it with the signing app of your choice. It also runs
+   from [LiveContainer](https://github.com/LiveContainer/LiveContainer), but the frame rate was less
+   steady there at 60 fps than with the app installed by itself.
 3. **Create a profile.** Open the app and tap **New Profile** on the home screen, or **Import**
    to bring in profiles exported from the app before. Each profile is its own player, with its own
    alias and careers, like a profile on the console.
@@ -106,8 +108,10 @@ Nitrous Instant Refill, No Damage, Never Blow Engine, Infinite Repair Markers, A
 - Touch driving controls, with their own speedometer: steering as buttons or analogue, adjustable
   opacity, phone vibration and launch control for drag races.
 - Gyro steering: steer by turning the phone, with an adjustable maximum rotation and deadzone, and
-  an overlay that shows how far you steer.
-- Touch on the game's own menus, and an iOS keyboard for its text fields.
+  an overlay that shows how far you steer. The camera can roll with the phone (Camera Roll), and the
+  hood cameras can turn into the corner (Look Into Corners).
+- Touch on the game's own menus, with an iOS keyboard for its text fields, and in the garage: paint,
+  vinyls and decals, parts, Autosculpt, tuning, blueprints, and custom race days.
 
 Touch driving controls and remapped controls need the game's own controls set to Configuration 1.
 
