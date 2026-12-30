@@ -114,6 +114,38 @@ def cflags(build, target):
     return flags + ["-w", "-DHAVE_AV_CONFIG_H", f"-I{build}", f"-I{SRC}"]
 
 
+# FFmpeg's XMA decoder has room for 8 streams of 8 channels, all of it cleared
+# when one is made: 5.6 MiB, ~3.7 of them really in use, and the game has up to
+# ~110 at once. Its sounds are one stream of 1 or 2 channels each (audio.cpp),
+# so ours has room for that. More than that is refused when it is opened.
+SMALLER = {
+    "wmaprodec.c": [
+        (r"^#define WMAPRO_MAX_CHANNELS    8\b", "#define WMAPRO_MAX_CHANNELS    2"),
+        (r"^#define XMA_MAX_STREAMS         8\b", "#define XMA_MAX_STREAMS         1"),
+        # (between decoder and reader; it grows by itself if it is ever too small)
+        (r"av_audio_fifo_alloc\(avctx->sample_fmt, 1, 64 \* 512\)", "av_audio_fifo_alloc(avctx->sample_fmt, 1, 16 * 512)"),
+    ],
+}
+
+
+def smaller(build, src):
+    """Our copy of an FFmpeg source with SMALLER's changes (the clone stays as it is)."""
+    name = os.path.basename(src)
+    if name not in SMALLER:
+        return src
+    text = open(src, encoding="utf-8").read()
+    for old, new in SMALLER[name]:
+        text, n = re.subn(old, new, text, flags=re.M)
+        if not n:
+            raise SystemExit(f"{src}: not found: {old} (another FFmpeg version? see SMALLER)")
+    out = os.path.join(build, "smaller", name)
+    if not os.path.exists(out) or open(out, encoding="utf-8").read() != text:
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        with open(out, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", choices=("ios", "win"), required=True)
@@ -141,12 +173,15 @@ def main():
     objdir = os.path.join(build, "obj")
     os.makedirs(objdir, exist_ok=True)
     jobs, objs = [], []
-    for lib, src in srcs:
+    for lib, original in srcs:
+        src = smaller(build, original)
         obj = os.path.join(objdir, lib + "_" + os.path.basename(src)[:-2] + (".obj" if a.target == "win" else ".o"))
         objs.append(obj)
         if os.path.exists(obj) and os.path.getmtime(obj) > os.path.getmtime(src):
             continue
         inc = []  # not -I<lib>: libavutil/time.h would hide the system <time.h>
+        if src != original:  # (its #include "..." are next to the original)
+            inc = [("/clang:" if a.target == "win" else "") + "-iquote" + os.path.dirname(original)]
         if a.target == "win":
             jobs.append([cc, "/nologo", "/c", "/O2", "/MT"] + flags + inc + [src, f"/Fo{obj}"])
         else:

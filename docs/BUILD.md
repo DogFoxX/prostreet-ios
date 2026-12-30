@@ -108,7 +108,7 @@ The steps, in order:
 3. `tools/tu2.py`: the game's program, with Title Update 2 applied, to `out/private/tu2`
 4. `tools/recomp.py`: the program recompiled to C++, in `out/recomp/ppc`
 5. `tools/build_guest.py`: that code compiled for arm64
-6. `tools/build_ffmpeg.py`: FFmpeg's XMA decoder
+6. `tools/build_ffmpeg.py`: FFmpeg's XMA decoder, with room for one stream of two channels instead of 8 of 8 (`SMALLER`; your clone isn't changed)
 7. `tools/gen_textures.py`: the HD UI and HD Liveries packs, and `tools/gen_buttons.py`: the
    PlayStation button prompts, to `out/mods`
 8. The app, linked and packed into the IPA, with the shader list `tools/pipeline_list.py` makes
