@@ -370,6 +370,9 @@ void LogFront(const Front& f) {
   for (const Text& t : f.texts)
     if (t.rect.x0 < kWidth / 2 && t.rect.x1 > -kWidth / 2 && t.rect.y0 < kHeight / 2 && t.rect.y1 > -kHeight / 2)
       PS_LOG("touch", "  '%s' at %.0f, %.0f", t.text.c_str(), t.rect.x0, (t.rect.y0 + t.rect.y1) / 2);
+  static const bool all = std::string(getenv("PS_TOUCH_LOG") ? getenv("PS_TOUCH_LOG") : "") == "2";
+  for (const auto& b : f.boxes)
+    if (all) PS_LOG("touch", "  box %08X: %.0f, %.0f to %.0f, %.0f", Ld32(b.first + 0x10), b.second.x0, b.second.y0, b.second.x1, b.second.y1);
   for (uint32_t p : f.pkgs)
     if (const uint32_t b = Ld32(p + 0x8C); IsPointer(b)) PS_LOG("touch", "  %s: its button is %08X", PackageName(p).c_str(), Ld32(b + 0x10));
 }
@@ -814,6 +817,401 @@ bool TapTransform(const Front& front, Point at) {
   return false;
 }
 
+// ---- screens whose rows ignore the mouse ----
+
+// A screen's object: its package +0x40, there +0x1C; +0 its functions (+4: takes a message, as from the
+// controller). Those with a list have it at +0x20 (as the rewards' above; +0x1C the first row that is shown).
+// The rest of the race day and garage screens keep what is highlighted in the state manager in charge: the
+// last one of a chain ([82C32AA0], +0xB0 the next), +0 its functions, +4 which part of the screen it is at.
+constexpr uint32_t kUp = 0x72619778, kDown = 0x911C0A4B, kBack = 0x911AB364;
+constexpr uint32_t kManager = 0x82C32AA0;
+constexpr uint32_t kTuneStep = 0x82068BCC;  // (a step of a tuning slider)
+constexpr uint32_t kRaceDayManager = 0x820D80C0, kEventsManager = 0x820D8280;  // (their functions)
+
+bool g_mute = false;  // several steps at once: only one is heard
+
+uint32_t ScreenOf(uint32_t pkg) {
+  const uint32_t w = Ld32(pkg + 0x40), s = IsPointer(w) ? Ld32(w + 0x1C) : 0;
+  return IsPointer(s) ? s : 0;
+}
+uint32_t ManagerInCharge() {
+  uint32_t m = Ld32(kManager);
+  for (int i = 0; i < 16 && IsPointer(Ld32(m + 0xB0)); i++) m = Ld32(m + 0xB0);
+  return m;
+}
+void Send(uint32_t screen, uint32_t message) {
+  Guest call;
+  call(Ld32(Ld32(screen) + 4), {screen, message, 0, 1, 0});
+}
+void Play(uint32_t sound) {
+  Guest call;
+  call(kPlaySound, {Ld32(kSound), sound});
+}
+
+// The stick's steps up and down (or left and right) that bring the highlight from place() to `to`. Whether it got there.
+template <class Place>
+bool Walk(uint32_t screen, int to, Place place, bool sideways = false, bool heard = true) {
+  const int from = place();
+  if (from == to) return true;
+  int at = from;
+  g_mute = true;
+  for (int i = 0; i < 128 && at != to && (at < to) == (from < to); i++) {
+    Send(screen, at < to ? (sideways ? kRight : kDown) : (sideways ? kLeft : kUp));
+    const int now = place();
+    if (now == at) break;
+    at = now;
+  }
+  g_mute = false;
+  if (heard && at != from) Play(sideways ? (at > from ? 8 : 7) : at > from ? 5 : 6);
+  return at == to;
+}
+
+struct Row {
+  int n = -1;  // from 0
+  Rect rect;
+};
+// The one of `n` things under the finger whose names' hashes follow each other.
+Row RowAt(const Front& front, Point at, uint32_t first, int n, float reach = 4) {
+  Row best;
+  for (const Target& t : front.targets) {
+    const uint32_t i = Ld32(t.obj + 0x10) - first;
+    if (i >= uint32_t(n) || !t.shown) continue;
+    if (const float d = t.rect.Distance(at); d <= reach) reach = d, best = {int(i), t.rect};
+  }
+  return best;
+}
+
+// The screens with a list: how many rows are shown and the first one's name. With sliders: their arrows' names.
+struct ListScreen {
+  const char* name;
+  int shown;
+  uint32_t row, less, more;
+};
+constexpr ListScreen kLists[] = {
+    {"FECustomizePart_LIST.fng", 4, 0x6FFD57C5, 0, 0},
+    {"FE_Autosculpt.fng", 3, 0xF85A401D, 0x7BCD6704, 0x7C51B6D7},
+    {"FECustomization_TUNING.fng", 4, 0, 0x7BCD6704, 0x7C51B6D7},
+    {"FEVinylsLayerList.fng", 6, 0x6FFD57C5, 0, 0},
+};
+
+struct List {
+  const ListScreen* kind = nullptr;
+  uint32_t pkg = 0, screen = 0;
+  uint32_t list() const { return screen + 0x20; }
+  int first() const { return int(Ld32(list() + 0x1C)); }
+  int count() const {
+    int n = 0;
+    for (uint32_t i = Ld32(list() + 0x10); i != list() + 0x10 && IsPointer(i) && n < 1000; i = Ld32(i)) n++;
+    return n;
+  }
+  int place() const {
+    Guest call;
+    return int(call(kListPlace, {list()}));
+  }
+  uint32_t item(int n) const {
+    uint32_t i = Ld32(list() + 0x10);
+    for (; n > 0 && i != list() + 0x10 && IsPointer(i); n--) i = Ld32(i);
+    return i != list() + 0x10 && IsPointer(i) ? i - 4 : 0;
+  }
+  bool WalkTo(int n, bool heard = true) const {
+    return Walk(screen, n, [this] { return place(); }, false, heard);
+  }
+};
+
+List ListInFront(const Front& front) {
+  if (front.pkgs.size() != 1) return {};
+  const std::string name = PackageName(front.pkgs[0]);
+  for (const ListScreen& l : kLists)
+    if (name == l.name)
+      if (const uint32_t s = ScreenOf(front.pkgs[0])) return {&l, front.pkgs[0], s};
+  return {};
+}
+
+// The box of each row that is shown. (Tuning has none of its own: around its arrows. The vinyls' layers have, but not for
+// the mouse.)
+Rect RowOf(const Front& front, const List& l, int row) {
+  Rect less{}, more{};
+  for (const Target& t : front.targets) {
+    const uint32_t name = Ld32(t.obj + 0x10);
+    if (!t.shown) continue;
+    if (l.kind->row && name == l.kind->row + row) return t.rect;
+    if (l.kind->less && name == l.kind->less + row) less = t.rect;
+    if (l.kind->more && name == l.kind->more + row) more = t.rect;
+  }
+  for (const auto& b : front.boxes)
+    if (l.kind->row && Ld32(b.first + 0x10) == l.kind->row + row) return b.second;
+  if (l.kind->row || !(less.x1 > less.x0) || !(more.x1 > more.x0)) return {1e6f, 1e6f, 1e6f, 1e6f};
+  return {less.x0 - 142, less.y0 - 23, more.x1 + 146, more.y1 + 8};
+}
+int RowAt(const Front& front, const List& l, Point at) {
+  for (int i = 0; i < l.kind->shown && l.first() + i < l.count(); i++)
+    if (RowOf(front, l, i).Has(at)) return l.first() + i;
+  return -1;
+}
+
+// A row's slider: item +0x18. +0x28 and +0x2C its arrows, +0x30 its bar, +0x84 u8 whether it can be changed, +0xB8 most,
+// +0xBC least, +0xC4 value, +0xE8 and +0xEC Autosculpt's steps (held, one press).
+uint32_t SliderOf(const List& l, int n) {
+  if (!l.kind->less) return 0;
+  const uint32_t item = l.item(n), s = item ? Ld32(item + 0x18) : 0;
+  return IsPointer(s) ? s : 0;
+}
+
+// The finger on a bar: the value is put a step beside what is wanted, and the stick does the rest (see SetSlider).
+void SetBar(const List& l, uint32_t slider, const Rect& bar, float x) {
+  if (!Ld8(slider + 0x84)) return;
+  const float part = std::clamp((x - bar.x0) / std::max(bar.x1 - bar.x0, 1.f), 0.f, 1.f);
+  if (l.kind->row) {  // Autosculpt
+    const float most = LdF(slider + 0xB8), least = LdF(slider + 0xBC), step = LdF(slider + 0xEC), now = LdF(slider + 0xC4);
+    if (!(step > 0) || !(most > least)) return;
+    const float to = std::clamp(least + std::round(part * (most - least) / step) * step, least, most);
+    if (std::fabs(to - now) < step / 2) return;
+    const float held = LdF(slider + 0xE8);
+    StF(slider + 0xE8, step);
+    StF(slider + 0xC4, to > now ? to - step : to + step);
+    Send(l.screen, to > now ? kRight : kLeft);
+    StF(slider + 0xE8, held);
+    if (Logging()) PS_LOG("touch", "  slider %.2f to %.2f: %.2f", now, to, LdF(slider + 0xC4));
+    return;
+  }
+  // Tuning: its value is where its marker is (+0x44, its data's +0x1C) from the bar's middle, +0x114 to each end; it goes
+  // from +0x118 to +0x11C, which is about -1 to 1.
+  const uint32_t marker = Ld32(slider + 0x44), data = IsPointer(marker) ? Ld32(marker + 0x2C) : 0;
+  const float wide = LdF(slider + 0x114), least = LdF(slider + 0x118), most = LdF(slider + 0x11C), step = LdF(kTuneStep);
+  if (!IsPointer(data) || !(wide > 0) || !(most > least) || !(step > 0)) return;
+  const float now = LdF(data + 0x1C) / wide, to = std::clamp(std::round((x - bar.Middle().x) / wide / step) * step, least, most);
+  if (std::fabs(to - now) < step / 2) return;
+  StF(data + 0x1C, (to > now ? to - step : to + step) * wide);
+  Send(l.screen, to > now ? kRight : kLeft);
+  if (Logging()) PS_LOG("touch", "  tuning %.3f to %.3f: %.3f", now, to, LdF(data + 0x1C) / wide);
+}
+
+// A finger on such a screen that moves: a bar's value, or the list goes along with it.
+struct ListDrag {
+  uint32_t screen = 0, slider = 0;
+  Rect bar;
+  float y = 0, high = 0;  // (a row's height)
+  int first = 0;
+};
+ListDrag g_listDrag;
+
+// The bar of a row's slider, if the finger is on it: x1 is over x0 then. (Tuning's: from arrow to arrow.)
+Rect BarAt(const Front& front, const List& l, int n, Point at) {
+  const uint32_t slider = SliderOf(l, n), row = uint32_t(n - l.first());
+  if (!slider) return {};
+  Rect bar{};
+  if (l.kind->row) {
+    if (const Rect* r = front.BoxOf(Ld32(slider + 0x30))) bar = *r;
+  } else {
+    for (const Target& t : front.targets) {
+      const uint32_t name = Ld32(t.obj + 0x10);
+      if (t.shown && name == l.kind->less + row) bar.x0 = t.rect.x1, bar.y0 = t.rect.y0, bar.y1 = t.rect.y1;
+      if (t.shown && name == l.kind->more + row) bar.x1 = t.rect.x0;
+    }
+  }
+  if (at.x < bar.x0 - 2 || at.x > bar.x1 + 2 || std::fabs(at.y - bar.Middle().y) > 14) return {};
+  return bar;
+}
+
+void ListDragFrame(uint32_t engine, const Drag& d) {
+  if (!d.began && !g_listDrag.screen) return;
+  const Front front = LookAtFront(engine);
+  const List l = ListInFront(front);
+  if (d.began) {
+    g_listDrag = {};
+    const int n = l.screen ? RowAt(front, l, d.start) : -1;
+    if (n < 0) return;
+    const Rect row = RowOf(front, l, 0);
+    g_listDrag = {l.screen, 0, {}, d.start.y, row.y1 - row.y0, l.first()};
+    if (l.kind->shown > 1 && l.count() > 1) g_listDrag.high = std::max(RowOf(front, l, 1).y0 - row.y0, 10.f);
+    if (const Rect bar = BarAt(front, l, n, d.start); bar.x1 > bar.x0) {
+      g_listDrag.slider = SliderOf(l, n), g_listDrag.bar = bar;
+      l.WalkTo(n);
+    }
+    PS_LOG("touch", "drag from %.0f, %.0f: %s", d.start.x, d.start.y, g_listDrag.slider ? "a slider" : "a list");
+  }
+  if (!l.screen || l.screen != g_listDrag.screen) return void(g_listDrag = {});
+  if (g_listDrag.slider) {
+    if ((d.began || d.moved) && SliderOf(l, l.place()) == g_listDrag.slider) SetBar(l, g_listDrag.slider, g_listDrag.bar, d.at.x);
+  } else if (d.moved) {
+    // The row that comes into view gets the highlight: the list only moves with that.
+    const int last = std::max(l.count() - l.kind->shown, 0);
+    const int to = std::clamp(g_listDrag.first + int(std::lround((g_listDrag.y - d.at.y) / g_listDrag.high)), 0, last);
+    const int was = l.first();
+    if (to != was) l.WalkTo(to > was ? to + l.kind->shown - 1 : to);
+  }
+  if (!d.down) g_listDrag = {};
+}
+
+bool TapList(const Front& front, Point at) {
+  const List l = ListInFront(front);
+  if (!l.screen) return false;
+  const int n = RowAt(front, l, at);
+  if (n < 0) return false;
+  const bool there = l.place() == n;
+  PS_LOG("touch", "tap at %.0f, %.0f: row %d of %d%s", at.x, at.y, n + 1, l.count(), there ? ", highlighted already" : "");
+  const uint32_t slider = SliderOf(l, n);
+  if (!l.kind->less) {
+    if (there) Press(kPadA, 0);
+    else l.WalkTo(n);
+    return true;
+  }
+  if (!l.WalkTo(n) || !slider || !Ld8(slider + 0x84)) return true;
+  // Its arrows and its bar right away. Beside them only the highlight: A is for all the sliders there.
+  const int row = n - l.first();
+  if (RowAt(front, at, l.kind->less + row, 1, 8).n == 0) Send(l.screen, kLeft);
+  else if (RowAt(front, at, l.kind->more + row, 1, 8).n == 0) Send(l.screen, kRight);
+  else if (const Rect bar = BarAt(front, l, n, at); bar.x1 > bar.x0) SetBar(l, slider, bar, at.x);
+  return true;
+}
+
+// The garage's blueprints (FECarsBlueprints.fng). Its object: +0x134 the highlighted one, +0x138 u8 the menu beside it is
+// open, +0x13C what is highlighted there.
+bool TapBlueprint(const Front& front, Point at) {
+  if (front.pkgs.size() != 1 || PackageName(front.pkgs[0]) != "FECarsBlueprints.fng") return false;
+  const uint32_t s = ScreenOf(front.pkgs[0]);
+  if (!s) return false;
+  const bool open = Ld8(s + 0x138);
+  if (const Row option = RowAt(front, at, 0x9E072202, 5); open && option.n >= 0) {
+    PS_LOG("touch", "tap at %.0f, %.0f: option %d of the blueprint", at.x, at.y, option.n + 1);
+    if (int(Ld32(s + 0x13C)) == option.n) Press(kPadA, 0);
+    else Walk(s, option.n, [s] { return int(Ld32(s + 0x13C)); });
+    return true;
+  }
+  const Row row = RowAt(front, at, 0x12FD91F1, 3);
+  if (row.n < 0) return false;
+  const bool there = int(Ld32(s + 0x134)) == row.n;
+  PS_LOG("touch", "tap at %.0f, %.0f: blueprint %d%s", at.x, at.y, row.n + 1, there ? ", highlighted already" : "");
+  if (open) Send(s, kBack);
+  else if (there) return Press(kPadA, 0), true;
+  if (!there && !Ld8(s + 0x138)) Walk(s, row.n, [s] { return int(Ld32(s + 0x134)); });
+  return true;
+}
+
+// Create Race Day (FE_RaceDayCreation.fng). Its manager: +4 1 the slot, 2 the settings, 3 Define Race Events; +0x698 u8
+// which of the five slots, each 0x128 long: +0x130 u8 the highlighted setting, +0x131 u8 there is a race day in it.
+bool TapRaceDay(const Front& front, Point at) {
+  if (front.pkgs.size() != 1 || PackageName(front.pkgs[0]) != "FE_RaceDayCreation.fng") return false;
+  const uint32_t s = ScreenOf(front.pkgs[0]), m = ManagerInCharge();
+  if (!s || !m || Ld32(m) != kRaceDayManager) return false;
+  const auto slot = [m] { return int(Ld8(m + 0x698)); };
+  const auto place = [m, slot] {
+    const uint32_t part = Ld32(m + 4);
+    return part == 1 ? 0 : part == 2 ? 1 + Ld8(m + slot() * 0x128 + 0x130) : 5;
+  };
+  constexpr uint32_t kSlots[5] = {0x6AB4CE3A, 0x6AC6E6BB, 0x6AD8FF3C, 0x6AEB17BD, 0x6AFD303E};
+  int to = -1, way = 0, wanted = -1;
+  if (RowAt(front, at, 0x209B751F, 1, 8).n == 0) to = 0, way = 1;
+  else if (RowAt(front, at, 0xB54D454F, 1, 8).n == 0) to = 0, way = -1;
+  else if (RowAt(front, at, 0x321D4174, 1).n == 0) to = 0;
+  else if (RowAt(front, at, 0xF4051583, 1).n == 0) to = 5;
+  for (int i = 0; to < 0 && i < 5; i++)
+    if (RowAt(front, at, kSlots[i], 1, 2).n == 0) to = 0, wanted = i;
+  for (int i = 0; to < 0 && i < 4; i++) {
+    if (RowAt(front, at, 0x39550BE5 + i, 1, 6).n == 0) to = 1 + i, way = 1;
+    else if (RowAt(front, at, 0x2200B752 + i, 1, 6).n == 0) to = 1 + i, way = -1;
+    else if (const Row r = RowAt(front, {std::max(at.x, 0.f), at.y}, 0x3410299B + i, 1); r.n == 0 && at.x > -295) to = 1 + i;  // (its name is left of it)
+  }
+  if (to < 0) return false;
+  const bool there = place() == to && (wanted < 0 || wanted == slot());
+  PS_LOG("touch", "tap at %.0f, %.0f: race day, row %d%s%s", at.x, at.y, to, way > 0 ? ", more" : way < 0 ? ", less" : "", there ? ", highlighted already" : "");
+  if (there && !way) {
+    if (!Ld8(m + slot() * 0x128 + 0x131)) Press(kPadA, 0);  // (A deletes the race day of a slot that has one: only with its prompt)
+    return true;
+  }
+  if (!Walk(s, to, place, false, !way && wanted < 0)) return true;
+  if (wanted >= 0) {
+    if (!Walk(s, wanted, slot, true)) return true;
+  } else if (way) {
+    Send(s, way > 0 ? kRight : kLeft);
+  }
+  return true;
+}
+
+// Define Race Events (FE_RaceDayDefineEvents_New.fng). Its manager: +4 2 the list of events, 8 or 9 Save Race Day, and
+// while one is changed 3 its mode, 4 its type, 5 the track, 6 the laps. What +0xC4 points to: +0x124 u8 the highlighted
+// event, +0x125 u8 how many there are (after them: Add Event). Event n's mode: +0x118 + 4n, u8.
+bool TapEvents(const Front& front, Point at) {
+  if (front.pkgs.size() != 1 || PackageName(front.pkgs[0]) != "FE_RaceDayDefineEvents_New.fng") return false;
+  const uint32_t s = ScreenOf(front.pkgs[0]), m = ManagerInCharge();
+  if (!s || !m || Ld32(m) != kEventsManager || !IsPointer(Ld32(m + 0xC4))) return false;
+  const auto part = [m] { return int(Ld32(m + 4)); };
+  const auto event = [m] { return int(Ld8(Ld32(m + 0xC4) + 0x124)); };
+  const auto changing = [part] { return part() >= 3 && part() <= 6; };
+  constexpr int kSave = 8;
+  if (const Row row = RowAt(front, at, 0x2575EF5B, kSave + 1); row.n >= 0) {
+    const bool taken = changing();
+    const int was = event();
+    PS_LOG("touch", "tap at %.0f, %.0f: event %d%s", at.x, at.y, row.n + 1, taken ? ", another was being changed" : "");
+    if (taken) Send(s, kAccept);  // (what was being changed is taken, as with the game's options)
+    if (changing() || (taken && row.n == was)) return true;
+    const auto place = [part, event] { return part() == 2 ? event() : kSave; };
+    if (!taken && place() == row.n) return Press(kPadA, 0), true;
+    Walk(s, row.n, place);
+    return true;
+  }
+  int to = -1, way = 0, mode = -1;
+  constexpr Rect kModes = {11, -147, 288, -90};  // (four pictures, not the mouse's)
+  if (kModes.Has(at)) to = 3, mode = std::clamp(int((at.x - kModes.x0) * 4 / (kModes.x1 - kModes.x0)), 0, 3);
+  for (int i = 0; to < 0 && i < 3; i++) {
+    if (RowAt(front, at, 0x39550BE5 + i, 1, 6).n == 0) to = 4 + i, way = 1;
+    else if (RowAt(front, at, 0x2200B752 + i, 1, 6).n == 0) to = 4 + i, way = -1;
+    else if (RowAt(front, at, 0x3410299B + i, 1).n == 0) to = 4 + i;
+  }
+  if (to < 0) return false;
+  bool shown = false;  // (its arrows are only there with it)
+  for (const Target& t : front.targets) shown |= t.shown && Ld32(t.obj + 0x10) == 0x39550BE5;
+  if (!shown) return false;
+  const auto now = [m, event] { return int(Ld8(m + 0x118 + 4 * event())); };
+  const bool there = part() == to && (mode < 0 || mode == now());
+  PS_LOG("touch", "tap at %.0f, %.0f: event's row %d%s%s", at.x, at.y, to - 2, way > 0 ? ", more" : way < 0 ? ", less" : "", there ? ", highlighted already" : "");
+  if (there && !way) return Press(kPadA, 0), true;
+  if (part() == 2) Send(s, kAccept);  // only shown so far: now it is changed
+  if (!changing() || !Walk(s, to, part, false, !way && mode < 0)) return true;
+  if (mode >= 0) Walk(s, mode, now, true);
+  else if (way) Send(s, way > 0 ? kRight : kLeft);
+  return true;
+}
+
+// The game type of a race day (FE_RaceDayEventSettings_New.fng), and the car for it (Car_Select.fng; its arrows are the
+// mouse's already).
+bool TapOneRow(const Front& front, Point at) {
+  if (front.pkgs.size() != 1) return false;
+  const std::string name = PackageName(front.pkgs[0]);
+  const uint32_t s = ScreenOf(front.pkgs[0]);
+  if (s && name == "FE_RaceDayEventSettings_New.fng") {
+    const bool more = RowAt(front, at, 0x39550BE5, 1, 8).n == 0, less = RowAt(front, at, 0x2200B752, 1, 8).n == 0;
+    if (more || less) return Send(s, more ? kRight : kLeft), true;
+    if (RowAt(front, at, 0xC0F0A1CA, 1).n == 0) return Press(kPadA, 0), true;
+  }
+  if (name == "Car_Select.fng" && RowAt(front, at, 0xF57A4BC6, 1, 6).n < 0 && RowAt(front, at, 0x068895F9, 1, 6).n < 0 &&
+      RowAt(front, at, 0x321D416F, 1).n == 0)
+    return Press(kPadA, 0), true;
+  return false;
+}
+
+// Beside a question (FeDialog.fng with two buttons or more): B, as some can only be left with that and don't say so
+// (how to pay for a part). Where B does nothing there, nor does this.
+bool TapBesideDialog(const Front& front, Point at) {
+  if (front.pkgs.size() != 1 || PackageName(front.pkgs[0]) != "FeDialog.fng" || !front.prompts.empty()) return false;
+  int buttons = 0;
+  Rect all{1e6f, 1e6f, -1e6f, -1e6f};
+  for (const Target& t : front.targets) {
+    if (!t.shown || !IsButton(t)) continue;
+    buttons++;
+    all = {std::min(all.x0, t.rect.x0), std::min(all.y0, t.rect.y0), std::max(all.x1, t.rect.x1), std::max(all.y1, t.rect.y1)};
+  }
+  if (buttons < 2 || (at.x > all.x0 - 40 && at.x < all.x1 + 40 && at.y < all.y1 + 70)) return false;
+  PS_LOG("touch", "tap at %.0f, %.0f: beside the question, B", at.x, at.y);
+  Press(kPadB, 0);
+  return true;
+}
+
+bool TapRows(const Front& front, Point at) {
+  return TapList(front, at) || TapBlueprint(front, at) || TapRaceDay(front, at) || TapEvents(front, at) || TapOneRow(front, at) ||
+         TapBesideDialog(front, at);
+}
+
 // A finger that moves, each frame.
 void DragFrame(uint32_t engine) {
   Drag d;
@@ -823,6 +1221,7 @@ void DragFrame(uint32_t engine) {
     g_drag.began = g_drag.moved = false;
   }
   TransformFrame(engine, d);
+  ListDragFrame(engine, d);
   if (d.began) {
     g_colours = {};
     if (Ld32(kColours)) g_colours = ColoursAt(LookAtFront(engine), d.start);
@@ -879,7 +1278,7 @@ void StartTap(uint32_t engine, Point at) {
     Press(best->button, best->trigger);
     return;
   }
-  if (TapRewardCar(front, at) || TapRepair(front, at) || TapTransform(front, at)) return;
+  if (TapRewardCar(front, at) || TapRepair(front, at) || TapTransform(front, at) || TapRows(front, at)) return;
   if (colour.on != Colour::None) {
     PS_LOG("touch", "tap at %.0f, %.0f: a colour", at.x, at.y);
     return SetColour(colour, at, true);
@@ -1216,6 +1615,8 @@ void TouchReset() {
   g_transform = {};
   g_turn = {};
   g_colours = {};
+  g_listDrag = {};
+  g_mute = false;
   g_buttons = 0;
   g_ownPad = g_tapped = false;
   g_skipStart = false;
@@ -1367,6 +1768,16 @@ PPC_FUNC(sub_824D50C8) {
   const uint32_t from = uint32_t(ctx.lr);
   if (g_inUpdate && from > 0x824D4778 && from < 0x824D4A74 && ctx.r8.u32 == 0) ctx.r8.u64 = 1;
   __imp__sub_824D50C8(ctx, base);
+}
+
+// The menus' sounds: (kSound's, which) and (its name).
+PPC_FUNC_IMPL(__imp__sub_82449508);
+PPC_FUNC(sub_82449508) {
+  if (!g_mute) __imp__sub_82449508(ctx, base);
+}
+PPC_FUNC_IMPL(__imp__sub_82449578);
+PPC_FUNC(sub_82449578) {
+  if (!g_mute) __imp__sub_82449578(ctx, base);
 }
 
 // The career map's messages: (screen, message, object, ...). The first tap on a
