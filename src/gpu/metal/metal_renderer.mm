@@ -737,6 +737,16 @@ id<MTLFunction> CompileMsl(id<MTLDevice> dev, const MslShader& m, bool points, u
   NSError* err = nil;
   MTLCompileOptions* opt = [MTLCompileOptions new];
   opt.fastMathEnabled = NO;
+  // Pixel shaders may reorder and join their arithmetic (0.1.8-8). Infinities
+  // and NaNs are still kept, which the generated code tests for, and so are the
+  // precise functions. Vertex shaders stay strict: the same vertex must land on
+  // the same spot in every pass.
+  if (m.entry == "xe_ps") {
+    if (@available(iOS 18.0, *)) {
+      opt.mathMode = MTLMathModeRelaxed;
+      opt.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+    }
+  }
   if (points) opt.preprocessorMacros = @{@"XE_POINTS" : @1};
   auto t0 = std::chrono::steady_clock::now();
   id<MTLLibrary> lib = [dev newLibraryWithSource:@(m.source.c_str()) options:opt error:&err];
@@ -3594,7 +3604,7 @@ void PrebuildMetalPipelines(const std::string& dir, const std::string& shipped, 
   id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
   // (kMslLayout: the generated shaders' interface; a new one makes the old
   // archive's functions useless, so it starts over instead of growing)
-  constexpr uint32_t kMslLayout = 3;  // 2: constants in three blocks (b18); 3: resolution scale across and down (0.0.8 b9)
+  constexpr uint32_t kMslLayout = 4;  // 2: constants in three blocks (b18); 3: resolution scale across and down (0.0.8 b9); 4: pixel shaders' relaxed math (0.1.8-8)
   NSString* stamp = [NSString stringWithFormat:@"%u %@ %@ msl%u", kRecordVersion, dev.name,
                                                NSProcessInfo.processInfo.operatingSystemVersionString, kMslLayout];
   NSFileManager* fm = NSFileManager.defaultManager;
