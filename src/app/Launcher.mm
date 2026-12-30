@@ -1394,6 +1394,17 @@ static NSString* PSCash(int64_t cash) {
                                 help:@"Shows how far your phone is turned, in a race"
                                   on:st.gyroRollOverlay
                               action:@selector(gyroOverlayChanged:)]];
+  [s addArrangedSubview:[self divider]];
+  [s addArrangedSubview:[self toggle:@"Camera Roll"
+                                help:@"The game's camera rolls with your phone, so the horizon stays level"
+                                  on:st.gyroCameraRoll
+                              action:@selector(gyroCameraRollChanged:)]];
+  [s addArrangedSubview:[self divider]];
+  [s addArrangedSubview:[self toggle:@"Look Into Corners"
+                                help:@"Turns the view a little into the corner as you steer with your phone. Only in the "
+                                     @"game's two hood cameras"
+                                  on:st.gyroCameraLook
+                              action:@selector(gyroCameraLookChanged:)]];
 }
 
 // "<title> <value>", the help text and the slider in steps of `step`; saved when let go.
@@ -1493,6 +1504,16 @@ static NSString* PSCash(int64_t cash) {
 
 - (void)gyroOverlayChanged:(UISwitch*)sw {
   PSSettings.shared.gyroRollOverlay = sw.on;
+  [PSSettings.shared save];
+}
+
+- (void)gyroCameraRollChanged:(UISwitch*)sw {
+  PSSettings.shared.gyroCameraRoll = sw.on;
+  [PSSettings.shared save];
+}
+
+- (void)gyroCameraLookChanged:(UISwitch*)sw {
+  PSSettings.shared.gyroCameraLook = sw.on;
   [PSSettings.shared save];
 }
 

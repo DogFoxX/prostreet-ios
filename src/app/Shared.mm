@@ -386,6 +386,8 @@ static NSDictionary* TouchScales(NSDictionary* saved) {
   if ([d[@"gyroDeadzone"] isKindOfClass:NSNumber.class])
     self.gyroDeadzone = std::clamp(round([d[@"gyroDeadzone"] doubleValue] * 10) / 10, 0.0, 2.0);
   if ([d[@"gyroRollOverlay"] isKindOfClass:NSNumber.class]) self.gyroRollOverlay = [d[@"gyroRollOverlay"] boolValue];
+  if ([d[@"gyroCameraRoll"] isKindOfClass:NSNumber.class]) self.gyroCameraRoll = [d[@"gyroCameraRoll"] boolValue];
+  if ([d[@"gyroCameraLook"] isKindOfClass:NSNumber.class]) self.gyroCameraLook = [d[@"gyroCameraLook"] boolValue];
   if ([PSSettings.touchSteerings containsObject:d[@"touchSteering"]]) self.touchSteering = d[@"touchSteering"];
   if ([d[@"phoneVibration"] isKindOfClass:NSNumber.class]) self.phoneVibration = [d[@"phoneVibration"] boolValue];
   if ([d[@"dragLaunchControl"] isKindOfClass:NSNumber.class]) self.dragLaunchControl = [d[@"dragLaunchControl"] boolValue];
@@ -471,6 +473,8 @@ static NSDictionary* TouchScales(NSDictionary* saved) {
   self.gyroMaxRotation = 45;
   self.gyroDeadzone = 0.2;
   self.gyroRollOverlay = YES;
+  self.gyroCameraRoll = NO;
+  self.gyroCameraLook = NO;
   self.touchSteering = @"buttons";
   self.phoneVibration = YES;
   self.dragLaunchControl = YES;
@@ -555,6 +559,8 @@ static NSDictionary* TouchScales(NSDictionary* saved) {
     @"gyroMaxRotation" : @(self.gyroMaxRotation),
     @"gyroDeadzone" : @(self.gyroDeadzone),
     @"gyroRollOverlay" : @(self.gyroRollOverlay),
+    @"gyroCameraRoll" : @(self.gyroCameraRoll),
+    @"gyroCameraLook" : @(self.gyroCameraLook),
     @"touchSteering" : self.touchSteering,
     @"phoneVibration" : @(self.phoneVibration),
     @"dragLaunchControl" : @(self.dragLaunchControl),

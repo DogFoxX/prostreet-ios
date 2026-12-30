@@ -1704,6 +1704,20 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
            [st save];
            [weak build];
          }];
+      [self row:@"Camera Roll" detail:nil checked:st.gyroCameraRoll checkSlot:YES chevron:nil enabled:YES bold:NO
+         action:^{
+           st.gyroCameraRoll = !st.gyroCameraRoll;
+           [st save];
+           apply(@"gyroTune");
+           [weak build];
+         }];
+      [self row:@"Look Into Corners" detail:nil checked:st.gyroCameraLook checkSlot:YES chevron:nil enabled:YES bold:NO
+         action:^{
+           st.gyroCameraLook = !st.gyroCameraLook;
+           [st save];
+           apply(@"gyroTune");
+           [weak build];
+         }];
     }
   } else if ([_page isEqualToString:@"gyroRotation"]) {
     back(@"Max. Rotation", @"gyro");
@@ -3130,7 +3144,7 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
           reading:^(PSGyroReading r) {
             const float steer = float([PSGyro steering:r.roll maxRotation:g_gyroMax.load() deadzone:g_gyroDeadzone.load()]);
             g_gyroShown = steer;
-            rt::SetGyroSteering(true, steer);
+            rt::SetGyroSteering(true, steer, float([PSGyro cameraRoll:r]));
           }];
   // The roll overlay: a line at the bottom middle, under the menu's gear; shown by tick: in a race.
   _rollBar = [PSGyroRollBar new];
@@ -3144,11 +3158,13 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
     [_rollBar.widthAnchor constraintEqualToAnchor:self.view.widthAnchor multiplier:0.3],
     _rollBottom,
   ]];
-  PS_LOG("gyro", "steering on: max rotation %ld, deadzone %.1f, roll overlay %s", (long)st.gyroMaxRotation,
-         st.gyroDeadzone, st.gyroRollOverlay ? "on" : "off");
+  PS_LOG("gyro", "steering on: max rotation %ld, deadzone %.1f, roll overlay %s, camera roll %s, look into corners %s",
+         (long)st.gyroMaxRotation, st.gyroDeadzone, st.gyroRollOverlay ? "on" : "off", st.gyroCameraRoll ? "on" : "off",
+         st.gyroCameraLook ? "on" : "off");
 }
 
-- (void)tuneGyro {  // Max. Rotation and Deadzone, from the settings
+- (void)tuneGyro {  // Max. Rotation, Deadzone and the camera, from the settings
+  rt::SetGyroCamera(PSSettings.shared.gyroCameraRoll, PSSettings.shared.gyroCameraLook);
   g_gyroMax = float(PSSettings.shared.gyroMaxRotation);
   g_gyroDeadzone = float(PSSettings.shared.gyroDeadzone);
 }
