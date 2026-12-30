@@ -811,7 +811,7 @@ MslShader GeneratePixelMsl(const Shader& ps, const MslPixelOptions& opt) {
   if (none) o += "  out.unused = float4(0.0f);\n";
   if (depth) o += "  out.depth = x61.x;\n";
   // Alpha test against oC0.a.
-  o += R"MSL(  if ((sys.alpha_test & 8u) != 0u) {
+  if (opt.alphaTest) o += R"MSL(  if ((sys.alpha_test & 8u) != 0u) {
     float a = )MSL" + std::string(g.exports_.count(0) ? "x0.w" : "0.0f") + R"MSL(, ref = sys.alpha_ref;
     bool pass;
     switch (sys.alpha_test & 7u) {

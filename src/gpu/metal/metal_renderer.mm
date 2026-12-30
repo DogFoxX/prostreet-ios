@@ -679,11 +679,15 @@ struct VsInfo {
   std::vector<MslTexture> textures;
 };
 
+constexpr uint32_t kNoAlphaTest = 2;  // in PipelineDesc::depthWrite
+
 // Everything that makes a game pipeline, without padding: it is the
 // pipeline's key (hashed as bytes) and its record in pipelines.bin.
 struct PipelineDesc {
   uint64_t vs = 0, ps = 0;  // shader hashes
-  uint32_t interpolatorMask = 0, colorMask = 0, depthWrite = 0, paramGenReg = 0xFF;  // MslPixelOptions
+  // MslPixelOptions. depthWrite: bit 0 depthWrite, bit 1 (kNoAlphaTest) no alphaTest. Records
+  // from before that bit don't say, and the prebuild makes both of those.
+  uint32_t interpolatorMask = 0, colorMask = 0, depthWrite = 0, paramGenReg = 0xFF;
   uint32_t colorFormat[4] = {};  // MTLPixelFormat per colour attachment (0 = none)
   uint32_t writeMask[4] = {};
   uint32_t blend[4] = {};
@@ -695,7 +699,8 @@ struct PipelineDesc {
     MslPixelOptions o;
     o.interpolatorMask = interpolatorMask;
     o.colorMask = colorMask;
-    o.depthWrite = depthWrite != 0;
+    o.depthWrite = depthWrite & 1;
+    o.alphaTest = !(depthWrite & kNoAlphaTest);
     o.paramGenReg = paramGenReg;
     return o;
   }
@@ -705,7 +710,8 @@ static_assert(sizeof(PipelineDesc) == 96, "PipelineDesc must have no padding");
 constexpr size_t kPipelineDescV1Size = 88;  // (version 1 records: no samples, alphaToCoverage)
 
 uint64_t PixelKey(uint64_t psHash, const MslPixelOptions& o) {
-  return Mix(Mix(Mix(Mix(psHash, o.interpolatorMask), o.colorMask), o.depthWrite), o.paramGenReg);
+  return Mix(Mix(Mix(Mix(psHash, o.interpolatorMask), o.colorMask), uint32_t(o.depthWrite) | (o.alphaTest ? 0 : kNoAlphaTest)),
+             o.paramGenReg);
 }
 uint64_t PointsKey(uint64_t vsHash) { return Mix(vsHash, 0x504F494E54ull); }
 
@@ -2522,6 +2528,8 @@ class MetalRenderer final : public Renderer {
     po.depthWrite = depth && (dc & 4);
     uint32_t pc = r[SQ_PROGRAM_CNTL];
     po.paramGenReg = (pc & (1u << 18)) ? ((r[SQ_CONTEXT_MISC] >> 8) & 0xFF) : 0xFF;
+    // Enabled, and not "always" (as sys.alphaTest below).
+    po.alphaTest = (r[RB_COLORCONTROL] & 8) && (r[RB_COLORCONTROL] & 7) != 7;
     const PixelVariant& ps = PixelFunction(*d.ps, po);
     if (!vsFn || ps.failed) {
       dropped_[0]++;
@@ -2566,7 +2574,7 @@ class MetalRenderer final : public Renderer {
     pd.ps = d.ps->hash;
     pd.interpolatorMask = po.interpolatorMask;
     pd.colorMask = po.colorMask;
-    pd.depthWrite = po.depthWrite ? 1 : 0;
+    pd.depthWrite = (po.depthWrite ? 1 : 0) | (po.alphaTest ? 0 : kNoAlphaTest);
     pd.paramGenReg = po.paramGenReg;
     for (uint32_t i = 0; i < 4; i++) {
       pd.colorFormat[i] = uint32_t(color[i] ? color[i]->tex.pixelFormat : MTLPixelFormatInvalid);
@@ -3556,6 +3564,18 @@ void PrebuildMetalPipelines(const std::string& dir, const std::string& shipped, 
       if (have.insert(p.Key()).second) all.push_back(p);
     PS_LOG("metal", "prebuild: %zu pipelines met on this device, %zu more from the app's list of %zu", own, all.size() - own,
            more.size());
+  }
+  // Records from before kNoAlphaTest: the game's draws may want either.
+  {
+    std::unordered_set<uint64_t> have;
+    for (auto& p : all) have.insert(p.Key());
+    const size_t met = all.size();
+    for (size_t i = 0; i < met; i++) {
+      PipelineDesc p = all[i];
+      p.depthWrite |= kNoAlphaTest;
+      if (have.insert(p.Key()).second) all.push_back(p);
+    }
+    PS_LOG("metal", "prebuild: %zu more without the alpha test", all.size() - met);
   }
   std::vector<PipelineDesc> todo;
   uint32_t counts = SampleCounts(aa), otherAa = 0;

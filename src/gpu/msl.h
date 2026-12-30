@@ -80,6 +80,9 @@ struct MslPixelOptions {
   uint32_t colorMask = 0;         // colour targets bound (bit i = oC_i)
   bool depthWrite = false;        // PS exports depth and a depth target exists
   uint32_t paramGenReg = 0xFF;    // SQ_PROGRAM_CNTL param_gen register, 0xFF = off
+  // The draw's alpha test can fail. Without it the code for it is left out: Apple's
+  // GPUs only skip hidden pixels of shaders that have no discard_fragment.
+  bool alphaTest = true;
 };
 MslShader GeneratePixelMsl(const Shader& ps, const MslPixelOptions& opt);
 
